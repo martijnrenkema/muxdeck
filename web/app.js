@@ -215,9 +215,12 @@ function hideCopyOffer() {
 function legacyCopy(text) {
   const ta = document.createElement("textarea");
   ta.value = text;
+  // Read-only: focusing it must not bring up the software keyboard.
+  ta.readOnly = true;
   ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
   document.body.appendChild(ta);
   ta.select();
+  ta.setSelectionRange(0, text.length); // iOS ignores select()
   let ok = false;
   try { ok = document.execCommand("copy"); } catch {}
   ta.remove();
@@ -860,7 +863,8 @@ class Pane {
   // line-mode wheel events, which xterm forwards as mouse-wheel reports.
   // tmux and Claude Code move several lines per wheel report, so one report
   // per three rows of finger travel keeps the content roughly under it.
-  // A long press opens the select view (native text selection) instead.
+  // A long press opens the select view instead; dragging before the finger
+  // lifts selects lines there.
   bindTouch(mount) {
     let startX = 0, startY = 0, lastY = 0, lastT = 0, acc = 0, vel = 0;
     let x = 0, y = 0, active = false, fling = 0, held = false, holdTimer = 0, trk = false;
@@ -900,13 +904,17 @@ class Pane {
         holdTimer = 0;
         held = true;
         navigator.vibrate?.(15);
-        this.openSelectView(startX, startY);
+        this.openSelectView(startY);
       }, 380);
     }, { capture: true, passive: true });
     mount.addEventListener("touchmove", (e) => {
       if (e.touches.length !== 1) return;
       const t = e.touches[0];
-      if (held) return;
+      if (held) {
+        e.preventDefault();
+        this.selectView?.drag(t.clientY);
+        return;
+      }
       if (!active) {
         const dx = Math.abs(t.clientX - startX), dy = Math.abs(t.clientY - startY);
         if (dx > 10 || dy > 10) cancelHold();
@@ -924,10 +932,12 @@ class Pane {
       scrollBy(d);
     }, { capture: true, passive: false });
     mount.addEventListener("contextmenu", (e) => { if (held || holdTimer) e.preventDefault(); }, { capture: true });
-    mount.addEventListener("touchcancel", cancelHold, { capture: true });
+    const release = () => { held = false; this.selectView?.release(); };
+    mount.addEventListener("touchcancel", () => { cancelHold(); if (held) release(); }, { capture: true });
     mount.addEventListener("touchend", (e) => {
       cancelHold();
-      if (held) { e.preventDefault(); return; }
+      // No click from this touch: it would land on the select view.
+      if (held) { e.preventDefault(); release(); return; }
       if (!active) return;
       active = false;
       if (performance.now() - lastT > 80 || Math.abs(vel) < 0.3) return;
@@ -942,15 +952,25 @@ class Pane {
     }, { capture: true });
   }
 
-  // Touch select view: the visible screen as plain text over the terminal,
-  // so Android/iOS selection handles and the system copy menu work. The word
-  // under the long press is preselected.
-  openSelectView(cx, cy) {
+  // Touch select view: the visible screen as plain text, laid over the
+  // terminal row for row, so nothing moves under the finger. Selecting is
+  // done here rather than with the system's handles, which phones only show
+  // for a selection the user made themselves and drop on the next tap:
+  //   - the long press selects the line under the finger, and dragging
+  //     before letting go extends it line by line;
+  //   - afterwards a tap on a line extends the selection to that line;
+  //   - a long press on the text itself still gives the system selection
+  //     (handles, the system copy menu) for part of a line.
+  // copy takes the system selection if there is one, else the lines, else
+  // the whole screen. A tap on a button clears a system selection before
+  // the click arrives, so the last one is remembered.
+  openSelectView(cy) {
     const term = this.term;
     if (!term) return;
     this.closeSelectView();
-    const host = this.el.querySelector(".pane-term");
-    const r = term.element.querySelector(".xterm-screen").getBoundingClientRect();
+    const screen = term.element.querySelector(".xterm-screen").getBoundingClientRect();
+    const cellH = screen.height / term.rows;
+    const cellW = screen.width / term.cols;
     const buf = term.buffer.active;
     const el = (tag, cls, text) => {
       const n = document.createElement(tag);
@@ -958,70 +978,183 @@ class Pane {
       if (text) n.textContent = text;
       return n;
     };
-    // Rows that run to the last column continue on the next row (soft wrap,
-    // or a TUI hard-wrapping a long URL), so join them without a newline.
+    // A row that runs to the last column continues on the next row (soft
+    // wrap, or a TUI hard-wrapping a long URL), so it is joined to it
+    // without a newline. A row ending in box art is a frame, not a wrap.
     const rows = [];
     for (let i = 0; i < term.rows; i++) {
       const line = buf.getLine(buf.viewportY + i);
       rows.push({ full: line?.translateToString(false) ?? "", wrapped: !!line?.isWrapped });
     }
-    let text = "";
-    const rowStart = [];
+    const n = rows.length;
     rows.forEach((row, i) => {
       const next = rows[i + 1];
-      const joins = next && (next.wrapped || /\S$/.test(row.full) && row.full.length >= term.cols);
-      rowStart.push(text.length);
-      text += joins ? row.full : row.full.replace(/\s+$/, "");
-      if (next && !joins) text += "\n";
+      row.join = !!next && (next.wrapped || (/[^\s\u2500-\u259f]$/.test(row.full) && row.full.length >= term.cols));
+      row.text = row.join ? row.full : row.full.replace(/\s+$/, "");
     });
-    const view = el("div", "select-view");
+    // Text of rows a..b, from column ca in row a up to column cb in row b.
+    const textOf = (a, ca, b, cb) => {
+      let out = "";
+      for (let i = a; i <= b; i++) {
+        const t = rows[i].text;
+        out += t.slice(i === a ? ca : 0, i === b ? cb : t.length);
+        if (i < b && !rows[i].join) out += "\n";
+      }
+      return out;
+    };
+    const lineStart = (i) => { while (i > 0 && rows[i - 1].join) i--; return i; };
+    const lineEnd = (i) => { while (i < n - 1 && rows[i].join) i++; return i; };
+
+    const view = el("div", "select-view dragging");
+    const box = el("div", "select-text");
+    box.style.font = `${term.options.fontSize}px ${term.options.fontFamily}`;
+    const rowEls = rows.map((row, i) => {
+      const r = el("div", "sr", row.text);
+      r.dataset.i = i;
+      r.style.height = r.style.lineHeight = `${cellH}px`;
+      box.appendChild(r);
+      return r;
+    });
     const bar = el("div", "select-bar");
-    const copyBtn = el("button", "", "copy");
-    const allBtn = el("button", "", "select all");
+    const copyBtn = el("button", "sel-copy", "copy");
+    const allBtn = el("button", "", "all");
     const closeBtn = el("button", "", "close");
-    bar.append(copyBtn, allBtn, closeBtn);
-    const pre = el("pre", "select-text");
-    pre.textContent = text;
-    pre.style.font = `${fontSize}px SF Mono, Menlo, Monaco, monospace`;
-    pre.style.lineHeight = `${r.height / term.rows}px`;
-    view.append(bar, pre);
-    host.parentElement.appendChild(view);
-    const close = () => { view.remove(); this.term?.focus(); };
-    const selected = () => {
+    // copy last: the bar is pinned to the right, so its most used button
+    // stays put while its label changes width.
+    bar.append(closeBtn, allBtn, copyBtn);
+    view.append(box, bar);
+    this.el.querySelector(".pane-body").appendChild(view);
+    // Line the text up with the terminal: same origin, same cell width.
+    const vr = view.getBoundingClientRect();
+    box.style.paddingTop = `${screen.top - vr.top}px`;
+    box.style.paddingLeft = `${screen.left - vr.left}px`;
+    box.style.paddingBottom = `${bar.offsetHeight + 24}px`;
+    const probe = el("span", "", "M".repeat(40));
+    rowEls[0]?.appendChild(probe);
+    const ls = cellW - probe.getBoundingClientRect().width / 40;
+    probe.remove();
+    if (Math.abs(ls) < cellW / 2) box.style.letterSpacing = `${ls}px`;
+
+    const rowAt = (y) => {
+      const top = box.getBoundingClientRect().top + parseFloat(box.style.paddingTop) - box.scrollTop;
+      return Math.min(n - 1, Math.max(0, Math.floor((y - top) / cellH)));
+    };
+    // Line selection: anchor and focus rows, widened to whole lines.
+    let anchor = -1, focus = -1;
+    const lineRange = () => anchor < 0 ? null
+      : [lineStart(Math.min(anchor, focus)), lineEnd(Math.max(anchor, focus))];
+    // System selection, mapped back onto the rows so joined rows copy
+    // without the line breaks the layout puts between them.
+    const point = (node, off) => {
+      if (node === box) return off >= n ? [n - 1, rows[n - 1].text.length] : [off, 0];
+      const r = (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest?.(".sr");
+      if (!r || !box.contains(r)) return null;
+      const i = +r.dataset.i;
+      return [i, node.nodeType === Node.TEXT_NODE ? off : (off ? rows[i].text.length : 0)];
+    };
+    const systemText = () => {
       const s = document.getSelection();
-      return s && pre.contains(s.anchorNode) ? s.toString() : "";
+      if (!s || s.isCollapsed || !s.rangeCount) return "";
+      const rg = s.getRangeAt(0);
+      if (!view.contains(rg.commonAncestorContainer)) return "";
+      const p = point(rg.startContainer, rg.startOffset), q = point(rg.endContainer, rg.endOffset);
+      return p && q ? textOf(p[0], p[1], q[0], q[1]) : s.toString();
+    };
+    let remembered = "";
+    const render = () => {
+      const lr = lineRange();
+      rowEls.forEach((r, i) => r.classList.toggle("on", !!lr && i >= lr[0] && i <= lr[1]));
+      if (remembered) copyBtn.textContent = "copy";
+      else if (lr) {
+        let lines = 0;
+        for (let i = lr[0]; i <= lr[1]; i = lineEnd(i) + 1) lines++;
+        copyBtn.textContent = lines === 1 ? "copy line" : `copy ${lines} lines`;
+      } else copyBtn.textContent = "copy all";
+    };
+    const setLines = (a, f) => {
+      anchor = a; focus = f;
+      remembered = "";
+      if (anchor >= 0) document.getSelection()?.removeAllRanges();
+      render();
+    };
+
+    const onSelChange = () => {
+      const t = systemText();
+      if (!t) return;
+      remembered = t;
+      anchor = focus = -1;
+      render();
+    };
+    // The system menu's own copy: same text the copy button would take.
+    const onCopy = (e) => {
+      const t = systemText();
+      if (!t || !e.clipboardData) return;
+      e.clipboardData.setData("text/plain", t);
+      e.preventDefault();
+    };
+    document.addEventListener("selectionchange", onSelChange);
+    document.addEventListener("copy", onCopy);
+
+    // Tapping a line extends the selection to it; tapping the only selected
+    // line drops it. A tap that only dismisses a system selection does not
+    // count as one.
+    let dismissing = false;
+    box.addEventListener("pointerdown", () => {
+      dismissing = !!systemText();
+      remembered = "";
+    });
+    box.addEventListener("click", (e) => {
+      if (dismissing || systemText()) { dismissing = false; render(); return; }
+      const i = rowAt(e.clientY);
+      const lr = lineRange();
+      if (lr && lr[0] === lineStart(i) && lr[1] === lineEnd(i)) setLines(-1, -1);
+      else setLines(anchor < 0 ? i : anchor, i);
+    });
+    view.addEventListener("contextmenu", (e) => { if (view.classList.contains("dragging")) e.preventDefault(); });
+
+    // Buttons act on pointerdown's terms: no focus move, no selection loss.
+    bar.addEventListener("pointerdown", (e) => e.preventDefault());
+    const hadFocus = document.activeElement === term.textarea;
+    let closed = false;
+    const close = (refocus = true) => {
+      if (closed) return; // the timer after a copy, then a detach
+      closed = true;
+      document.removeEventListener("selectionchange", onSelChange);
+      document.removeEventListener("copy", onCopy);
+      view.remove();
+      if (this.selectView === ctl) this.selectView = null;
+      if (refocus && hadFocus) this.term?.focus();
     };
     copyBtn.addEventListener("click", () => {
-      const text = selected() || pre.textContent;
+      const lr = lineRange();
+      const text = (systemText() || remembered || (lr ? textOf(lr[0], 0, lr[1], rows[lr[1]].text.length) : textOf(0, 0, n - 1, rows[n - 1].text.length)))
+        .replace(/\n+$/, "");
+      if (!text) return;
       const done = () => { copyBtn.textContent = "copied"; setTimeout(close, 600); };
-      (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject())
-        .then(done, () => { if (legacyCopy(text)) done(); });
+      const fail = () => { copyBtn.textContent = "copy failed"; };
+      (navigator.clipboard?.writeText ? navigator.clipboard.writeText(text) : Promise.reject())
+        .then(done, () => (legacyCopy(text) ? done() : fail()));
     });
-    allBtn.addEventListener("click", () => {
-      const range = document.createRange();
-      range.selectNodeContents(pre);
-      const s = document.getSelection();
-      s.removeAllRanges();
-      s.addRange(range);
-    });
-    closeBtn.addEventListener("click", close);
-    const row = Math.min(term.rows - 1, Math.max(0, Math.floor((cy - r.top) / (r.height / term.rows))));
-    const col = Math.max(0, Math.floor((cx - r.left) / (r.width / term.cols)));
-    const at = rowStart[row] + Math.min(col, Math.max(0, (rowStart[row + 1] ?? text.length) - rowStart[row] - 1));
-    if (/\S/.test(text[at] || "")) {
-      let a = at, b = at;
-      while (a > 0 && /\S/.test(text[a - 1])) a--;
-      while (b < text.length && /\S/.test(text[b])) b++;
-      const range = document.createRange();
-      range.setStart(pre.firstChild, a);
-      range.setEnd(pre.firstChild, b);
-      const sel = document.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
+    allBtn.addEventListener("click", () => setLines(0, n - 1));
+    closeBtn.addEventListener("click", () => close());
+
+    const start = rowAt(cy);
+    setLines(start, start);
+    const ctl = {
+      close,
+      // The finger that opened the view, still down: extend by lines.
+      drag: (y) => {
+        const i = rowAt(y);
+        if (i !== focus) { focus = i; render(); }
+      },
+      // It lifted: from here on the text is selectable the system's way.
+      release: () => view.classList.remove("dragging"),
+    };
+    this.selectView = ctl;
   }
 
   closeSelectView() {
+    this.selectView?.close(false);
     this.el.querySelector(".select-view")?.remove();
   }
 
@@ -1069,7 +1202,9 @@ class Pane {
       ws.onclose = null;
       try { ws.close(); } catch {}
       this.ws = null;
-      if (this.session === name && !this.deliberate) this.connect();
+      if (this.session !== name || this.deliberate) return;
+      if (document.hidden) this.msg("disconnected (tap to retry now)"); // resumeAll picks it up
+      else this.connect();
     }, limit);
     ws.onopen = () => {
       if (this.ws !== ws) { try { ws.close(); } catch {} return; }
@@ -1133,9 +1268,16 @@ class Pane {
     this.connect();
   }
 
+  // The backoff counters restart too: failures while the page was hidden or
+  // on the previous network say nothing about this attempt. Left as they
+  // were, a phone back from Wi-Fi to 5G whose first try fails (the network
+  // is not usable yet in the first moment) waited 15s for the next one,
+  // and a tap on the session was the faster way back.
   static resumeAll(awayMs) {
     for (const p of panes) {
       if (!p.session) continue;
+      p.retries = 0;
+      p.connectAttempts = 0;
       if (!p.alive() || awayMs > 15000) p.forceReconnect();
     }
   }
@@ -1146,12 +1288,22 @@ class Pane {
 
   async scheduleReconnect() {
     const name = this.session;
+    // A hidden page is not looked at, and a phone drops the new socket again
+    // within seconds: each try only grew the backoff. Becoming visible
+    // reconnects (resumeAll).
+    if (document.hidden) {
+      clearTimeout(this.retryTimer);
+      this.msg("disconnected (tap to retry now)");
+      return;
+    }
     try {
       // List the host the session actually lives on — checking a remote
       // key against the local list would declare it dead on any blip.
+      // Bounded: on a network that is still coming up this request can hang
+      // for half a minute, and the retry below waited for it.
       const i = name.indexOf(":");
       const listPath = i < 0 ? "/api/sessions" : `/api/remotes/${encodeURIComponent(name.slice(0, i))}/proxy/sessions`;
-      const sessions = await api(listPath);
+      const sessions = await api(listPath, AbortSignal.timeout ? { signal: AbortSignal.timeout(4000) } : {});
       if (!sessions.some((s) => s.name === name.slice(i + 1))) {
         this.detach();
         this.msg("session ended");
@@ -4236,6 +4388,7 @@ window.addEventListener("resize", () => panes.forEach((p) => p.sendResize()));
 // socket still reports as OPEN — so resume must go through resumeAll with
 // the measured time away, and a bfcache restore counts as a full absence.
 let hiddenAt = 0;
+let netMoved = false; // the network changed while the page was hidden
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     hiddenAt = Date.now();
@@ -4244,9 +4397,13 @@ document.addEventListener("visibilitychange", () => {
     return;
   }
   const away = hiddenAt ? Date.now() - hiddenAt : 0;
-  wsdbg.log("visible", { away });
-  Pane.resumeAll(away);
-  if (away > 15000) changesAbort?.abort();
+  wsdbg.log("visible", { away, net: netMoved ? 1 : 0 });
+  // A network change while away counts as a long absence: the sockets
+  // belong to the old network, whatever they report.
+  const gone = netMoved ? Infinity : away;
+  netMoved = false;
+  Pane.resumeAll(gone);
+  if (gone > 15000) changesAbort?.abort();
   if (refreshWhenVisible) { refreshWhenVisible = false; refreshSessions(); }
   for (const p of panes) { p.sendPresence(true); p.claim(); }
 });
@@ -4266,8 +4423,27 @@ window.addEventListener("pageshow", (e) => {
   wsdbg.log("bfcache-restore");
   Pane.resumeAll(Infinity);
 });
-window.addEventListener("online", () => wsdbg.log("online"));
+// Network changes (Wi-Fi to 5G and back, or back online): a socket made on
+// the old network can still report OPEN while nothing reaches it, and the
+// stale watchdog takes over a minute to notice. Reconnect at once, with
+// fresh backoff; while hidden, leave it to the return to the page.
+let netType = navigator.connection?.type;
+function networkMoved(why) {
+  wsdbg.log("net-change", { why, type: navigator.connection?.type || "" });
+  if (document.hidden) { netMoved = true; return; }
+  Pane.resumeAll(Infinity);
+  changesAbort?.abort();
+}
+window.addEventListener("online", () => networkMoved("online"));
 window.addEventListener("offline", () => wsdbg.log("offline"));
+// type is only reported on Android and ChromeOS; elsewhere it stays
+// undefined and the change events (bandwidth estimates) are ignored.
+navigator.connection?.addEventListener?.("change", () => {
+  const t = navigator.connection.type;
+  if (t === netType) return;
+  netType = t;
+  if (t && t !== "none") networkMoved(t);
+});
 
 // Awake-idle watchdog: the daemon heartbeats every 25s, so a visible pane
 // more than two beats quiet holds a suspect socket. An api() probe first
