@@ -6,8 +6,8 @@
 //
 // Usage: MUXDECK_BIN=/path/to/muxdeck node mobile.test.mjs
 // (default binary path: ../../muxdeck; PUPPETEER_EXECUTABLE_PATH picks the
-// browser). With MUXDECK_OLD_BIN, another build, it starts on that one and
-// updates to the first.
+// browser). With MUXDECK_OLD_BIN, a build with other web files, it starts on
+// that one and updates to the first.
 
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";

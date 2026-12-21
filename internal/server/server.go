@@ -62,6 +62,7 @@ type Server struct {
 	convMu   sync.Mutex
 	convs    map[string]convInfo // session → conversation its agent hooks reported
 	quiet    quietWatch
+	warm     *warmer
 	prompts  promptQueue
 	board    teamBoard
 	models   modelRegistry
@@ -85,7 +86,7 @@ type Server struct {
 func (s *Server) SetPush(m *push.Manager) { s.push = m }
 
 func New(static fs.FS, token string, foldCase bool, remotes *remote.Manager, mushruns *mushrun.Manager, relaym *relay.Manager, cloudm *cloud.Manager, powerm *power.Manager) *Server {
-	s := &Server{mux: http.NewServeMux(), token: token, foldCase: foldCase, agents: agent.NewStore(), subs: newSubagentTracker(), repos: newRepoCache(), ports: newPortCache(), remotes: remotes, mushruns: mushruns, relaym: relaym, cloudm: cloudm, powerm: powerm}
+	s := &Server{mux: http.NewServeMux(), token: token, foldCase: foldCase, agents: agent.NewStore(), subs: newSubagentTracker(), repos: newRepoCache(), ports: newPortCache(), remotes: remotes, mushruns: mushruns, relaym: relaym, cloudm: cloudm, powerm: powerm, warm: newWarmer()}
 	s.mux.Handle("/", &staticFiles{src: static})
 	s.mux.HandleFunc("POST /api/login", s.handleLogin)
 	s.mux.HandleFunc("GET /api/sessions", s.auth(s.handleList))
@@ -880,6 +881,7 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	defer s.warm.viewing(r)()
 	// Data frames come from the pty reader and the heartbeat ticker; gorilla
 	// allows one concurrent writer, so both go through this.
 	var wmu sync.Mutex

@@ -237,6 +237,12 @@ full-screen terminal with the muxdeck icon. On touch devices a key bar
 terminal to cover what software keyboards lack; hardware keyboards work
 as-is.
 
+Over Tailscale, a phone that slept for a few minutes used to wait 15 seconds
+for its tunnel to come back. For an hour after a phone leaves, the daemon
+sends it one empty packet each time the tunnel's key has expired (every three
+minutes), so that the tunnel is ready when it returns. This needs the
+`tailscale` command on the daemon's machine and does nothing without it.
+
 The app's files come from the service worker's cache, checked against the
 daemon by a hash over all of them. `tests/mobile` plays a phone against a
 sandboxed daemon: background, dead sockets, a network that comes up late.
