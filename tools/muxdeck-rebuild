@@ -95,7 +95,7 @@ check_and_build() {
   local log
   log=$(mktemp)
   if ! { go vet ./... && go test ./internal/... &&
-    { ! command -v node >/dev/null || { node --check web/app.js && node --check web/sw.js; }; }; } >"$log" 2>&1; then
+    { ! command -v node >/dev/null || { node --check web/app.js && node --check web/teams.js && node --check web/sw.js; }; }; } >"$log" 2>&1; then
     echo "vet/tests failed:" >&2
     grep -E -- "FAIL|panic|error|\.go:[0-9]+" "$log" | head -40 >&2 || tail -40 "$log" >&2
     rm -f "$log"

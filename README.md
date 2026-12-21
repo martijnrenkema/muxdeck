@@ -55,6 +55,10 @@ coding agents in tmux and following them from a phone:
   `gemini --resume`)
 - **Agents messaging each other** and handing off tasks in a session of
   their own (`muxdeck-msg`)
+- **Teams and inbox** in the sidebar. Set a lead, assign work, track
+  receipts and let `@auto` choose a free developer or reviewer based on
+  remaining quota, version-specific preferences and benchmark scores. See the
+  [team guide](integrations/agents/README.md#teams-and-messages).
 - **Touch**: swipe scrolling while tmux mouse mode is on, a long-press view
   for selecting and copying text, file upload by drag, paste or key, a key bar
   that wraps and folds away

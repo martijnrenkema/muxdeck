@@ -1,11 +1,12 @@
 // Minimal service worker: makes muxdeck installable as a PWA and keeps the
 // shell loadable. Network-first so deploys are never masked by stale caches;
 // the app is useless offline anyway (it needs a live WebSocket).
-const CACHE = "muxdeck-v7";
+const CACHE = "muxdeck-v9";
 const ASSETS = [
   "/",
   "/style.css",
   "/app.js",
+  "/teams.js",
   "/manifest.webmanifest",
   "/vendor/xterm.js",
   "/vendor/xterm.css",

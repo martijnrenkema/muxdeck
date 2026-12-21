@@ -47,7 +47,7 @@ func dialogOpen(screen string) bool {
 
 // Process names of the agents a prompt may be typed into (Claude Code can
 // show up as node).
-var agentCommands = map[string]bool{"claude": true, "codex": true, "gemini": true, "node": true}
+var agentCommands = map[string]bool{"claude": true, "codex": true, "gemini": true}
 
 // promptRefusal is a delivery that was not made for a reason that may pass
 // (a question on screen) or will not (no agent there). Code is for callers
@@ -101,7 +101,7 @@ func (s *Server) agentPane(session string) (tmux.Pane, error) {
 	want := s.registryPane(session)
 	var agents []tmux.Pane
 	for _, p := range panes {
-		if want != "" && p.ID == want {
+		if want != "" && p.ID == want && (p.Command == "claude" || p.Command == "node") {
 			return p, nil
 		}
 		if agentCommands[p.Command] {
@@ -140,7 +140,7 @@ func (s *Server) promptBlocked(session, pane string) error {
 			cur = &panes[i]
 		}
 	}
-	if cur == nil {
+	if cur == nil || (!agentCommands[cur.Command] && !(cur.Command == "node" && s.registryPane(session) == pane)) {
 		return refuse(refNoAgent, "the agent's pane is gone")
 	}
 	if cur.InMode {
@@ -163,26 +163,31 @@ func (s *Server) deliverPrompt(session, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("empty prompt")
 	}
-	mu := promptLock(session)
-	mu.Lock()
-	defer mu.Unlock()
 	pane, err := s.agentPane(session)
 	if err != nil {
 		return err
 	}
-	if err := s.promptBlocked(session, pane.ID); err != nil {
+	return s.deliverToPane(session, pane.ID, text)
+}
+
+func (s *Server) deliverToPane(session, pane, text string) error {
+	mu := promptLock(session)
+	mu.Lock()
+	defer mu.Unlock()
+	if err := s.promptBlocked(session, pane); err != nil {
 		return err
 	}
-	if err := tmux.PasteTo(pane.ID, text); err != nil {
-		return err
+	if err := tmux.PasteTo(pane, text); err != nil {
+		return refuse(refPasted, "paste status unknown: "+err.Error())
 	}
-	// Give the app a moment to take the paste. A question that came up in
-	// the meantime would take the Enter, so look once more.
 	time.Sleep(300 * time.Millisecond)
-	if err := s.promptBlocked(session, pane.ID); err != nil {
-		return refuse(refPasted, "the text is in the agent's prompt but was not sent: "+err.Error())
+	if err := s.promptBlocked(session, pane); err != nil {
+		return refuse(refPasted, "text pasted but not submitted: "+err.Error())
 	}
-	return tmux.Enter(pane.ID)
+	if err := tmux.Enter(pane); err != nil {
+		return refuse(refPasted, "submission status unknown: "+err.Error())
+	}
+	return nil
 }
 
 // --- Claude Code's inbox, for messages from other agents ---
@@ -199,6 +204,9 @@ func (s *Server) inboxOf(session string) string {
 	return s.regLive[session].Socket
 }
 
+var errInboxRefused = errors.New("inbox rejected the message")
+var errInboxUnknown = errors.New("inbox delivery uncertain")
+
 func deliverInbox(sock, text string) error {
 	if !filepath.IsAbs(sock) {
 		return errors.New("no inbox")
@@ -214,21 +222,50 @@ func deliverInbox(sock, text string) error {
 		"message": map[string]string{"role": "user", "content": text},
 	})
 	if _, err := c.Write(append(line, '\n')); err != nil {
-		return err
+		return errInboxUnknown
 	}
 	if uc, ok := c.(*net.UnixConn); ok {
 		_ = uc.CloseWrite()
 	}
-	// Claude Code may answer (a refusal, say); log what it says.
+	// A successful write is a transport receipt only. Never fall back
+	// to typing after sending any bytes, even on an ambiguous response.
 	_ = c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
-	buf := make([]byte, 512)
-	if n, _ := c.Read(buf); n > 0 {
-		log.Printf("prompt: inbox %s answered: %s", filepath.Base(sock), strings.TrimSpace(string(buf[:n])))
+	buf := make([]byte, 4096)
+	n, e := c.Read(buf)
+	if n == 0 {
+		if e == io.EOF {
+			return nil
+		}
+		if ne, ok := e.(net.Error); ok && ne.Timeout() {
+			return nil
+		}
+		return errInboxUnknown
 	}
-	return nil
+	reply := strings.TrimSpace(strings.ToLower(string(buf[:n])))
+	switch reply {
+	case "ok", "accepted", "success":
+		return nil
+	case "refused", "rejected", "denied", "error":
+		return errInboxRefused
+	}
+	var ack struct {
+		OK      *bool  `json:"ok"`
+		Success *bool  `json:"success"`
+		Error   any    `json:"error"`
+		Type    string `json:"type"`
+	}
+	if json.Unmarshal(buf[:n], &ack) == nil {
+		if ack.Error != nil || ack.Type == "error" || (ack.OK != nil && !*ack.OK) || (ack.Success != nil && !*ack.Success) {
+			return errInboxRefused
+		}
+		if ack.OK != nil || ack.Success != nil {
+			return nil
+		}
+	}
+	return errInboxUnknown
 }
 
-// --- queued delivery, for messages from other agents ---
+// --- ephemeral terminal input, including one-time dashboard approvals ---
 
 const (
 	promptQuiet   = 30 * time.Second // someone typed in the session this recently: wait
@@ -238,7 +275,7 @@ const (
 
 type queuedPrompt struct {
 	text  string
-	from  string // sending agent's session, told when the message is dropped
+	key   string // never replay terminal input to a reused name
 	added time.Time
 }
 
@@ -248,15 +285,14 @@ type promptQueue struct {
 	running map[string]bool
 }
 
-func (q *promptQueue) push(session, text, from string) int {
+func (q *promptQueue) push(session, text, key string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.m == nil {
 		q.m = map[string][]queuedPrompt{}
 		q.running = map[string]bool{}
 	}
-	q.m[session] = append(q.m[session], queuedPrompt{text, from, time.Now()})
-	return len(q.m[session])
+	q.m[session] = append(q.m[session], queuedPrompt{text, key, time.Now()})
 }
 
 func (q *promptQueue) len(session string) int {
@@ -272,9 +308,12 @@ func typing(session string) bool {
 
 // enqueue holds a prompt until the session can take it and starts the
 // session's worker if it has none. Messages go out in the order they came.
-// from is the session of the agent that sent it, or "".
-func (s *Server) enqueuePrompt(session, text, from string) {
-	s.prompts.push(session, text, from)
+func (s *Server) enqueuePrompt(session, text string) error {
+	key, err := tmux.Key(session)
+	if err != nil {
+		return err
+	}
+	s.prompts.push(session, text, key)
 	q := &s.prompts
 	q.mu.Lock()
 	start := !q.running[session]
@@ -283,6 +322,7 @@ func (s *Server) enqueuePrompt(session, text, from string) {
 	if start {
 		go s.promptWorker(session)
 	}
+	return nil
 }
 
 func (s *Server) promptWorker(session string) {
@@ -305,19 +345,6 @@ func (s *Server) promptWorker(session string) {
 				q.m[session] = q.m[session][1:]
 			}
 			q.mu.Unlock()
-			s.tellSender(head.from, session, why)
-		}
-		if ok, err := tmux.Exists(session); err == nil && !ok {
-			q.mu.Lock()
-			waiting := q.m[session]
-			delete(q.m, session)
-			q.running[session] = false
-			q.mu.Unlock()
-			log.Printf("prompt: %s: session ended, dropped %d queued message(s)", session, len(waiting))
-			for _, m := range waiting {
-				s.tellSender(m.from, session, "that session has ended")
-			}
-			return
 		}
 		if time.Since(head.added) > promptMaxWait {
 			drop("waited too long")
@@ -326,7 +353,26 @@ func (s *Server) promptWorker(session string) {
 		if typing(session) {
 			continue
 		}
-		err := s.deliverPrompt(session, head.text)
+		pane, err := s.agentPane(session)
+		if err == nil {
+			key, e := tmux.Key(session)
+			if e != nil {
+				continue
+			}
+			if key != head.key {
+				drop("session changed")
+				continue
+			}
+			if text := cleanPrompt(head.text); strings.TrimSpace(text) != "" {
+				err = s.deliverToPane(session, pane.ID, text)
+			} else {
+				drop("empty input")
+				continue
+			}
+		} else if errors.Is(err, tmux.ErrNoSession) {
+			drop("session ended")
+			continue
+		}
 		var ref *promptRefusal
 		switch {
 		case err == nil:
@@ -340,26 +386,6 @@ func (s *Server) promptWorker(session string) {
 			drop(ref.Msg)
 		}
 	}
-}
-
-// tellSender lets the agent that sent a queued message know it was never
-// delivered: it was told "queued", and would otherwise wait for an answer
-// to a message nobody got. The notice itself has no sender, so a notice
-// that cannot be delivered ends there.
-func (s *Server) tellSender(from, to, why string) {
-	if from == "" || from == to || !tmux.ValidName(from) {
-		return
-	}
-	if ok, err := tmux.Exists(from); err != nil || !ok {
-		return
-	}
-	text := "[muxdeck, not from the user: your message to the agent in tmux session '" + to +
-		"' was queued but not delivered (" + why + "). Send it again if it still matters.]"
-	if sock := s.inboxOf(from); sock != "" && deliverInbox(sock, text) == nil {
-		log.Printf("prompt: %s: told its agent that a message for %s was dropped", from, to)
-		return
-	}
-	s.enqueuePrompt(from, text, "")
 }
 
 // handlePrompt types a prompt into the agent of a session (muxdeck-msg).
@@ -387,20 +413,15 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "prompt too long (max 20000 characters)"})
 		return
 	}
-	if body.From != "" {
-		if sock := s.inboxOf(name); sock != "" {
-			text := cleanPrompt(body.Text)
-			if err := deliverInbox(sock, text); err == nil {
-				log.Printf("prompt: %s: message from %s delivered to Claude's inbox", name, body.From)
-				writeJSON(w, http.StatusOK, map[string]any{"sent": true, "via": "inbox"})
-				return
-			} else {
-				log.Printf("prompt: %s: inbox failed, typing it instead: %v", name, err)
-			}
-		}
+	if body.From != "" && body.Queue {
+		s.legacyMessage(w, name, body.From, body.Text)
+		return
 	}
 	queued := func(why string) {
-		s.enqueuePrompt(name, body.Text, body.From)
+		if err := s.enqueuePrompt(name, body.Text); err != nil {
+			s.promptError(w, err)
+			return
+		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "reason": why})
 	}
 	if body.Queue && s.prompts.len(name) > 0 {

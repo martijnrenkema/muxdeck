@@ -164,6 +164,7 @@ func serve() {
 		srv.SetPush(pm)
 	}
 	srv.SetSettingsPath(filepath.Join(filepath.Dir(defaultPushPath()), "settings.json"))
+	srv.StartTeams(filepath.Dir(defaultPushPath()))
 	srv.SetRestorePath(filepath.Join(filepath.Dir(defaultPushPath()), "restore.json"))
 	srv.StartQuietWatch()
 	srv.SetVersion(version)

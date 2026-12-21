@@ -160,8 +160,9 @@ Two parts, both optional:
 
 Codex 0.166+ runs a shared app-server daemon by default. It holds the
 rollout log open, so the watcher cannot find Codex under its pane, and it
-runs commands with stale TMUX variables, so `muxdeck-msg` cannot tell which
-session it is in. Turn it off:
+may run commands with stale TMUX variables. The team socket can match a
+known Codex conversation, but the watcher still needs the rollout under
+the pane. For the watcher, turn the shared daemon off:
 
 ```sh
 codex features disable daemon_auto_start
@@ -189,7 +190,7 @@ Gemini reports no limits or context use, so there are no chips.
 ## Agents talking to each other: `muxdeck-msg`
 
 Without arguments it lists the sessions running an agent, with the agent and
-its state. `muxdeck-msg <session> "<text>"` delivers the text as a prompt to
+its state. `muxdeck-msg <session> "<text>"` queues the text as a prompt for
 the agent there, headed with the sending session and the exact command to
 reply with. The reply arrives as a new prompt; nobody waits or reads another
 screen. It refuses sessions without an agent (in a shell the text would be a
@@ -213,24 +214,164 @@ its header. To hand a task to another agent, start it with
 `muxdeck-msg --new codex|claude|gemini "<task>"` instead of running it
 headless in your own shell. Only involve another agent when the user asks
 for it. Keep messages short and pass file paths instead of file contents.
+When the user authorizes a team, check `muxdeck-msg team` for current roles
+and limits. Prefer `muxdeck-msg assign @auto "task"` for routine delegation.
+Report progress, blockers and completion with the ID from the assignment.
+A receipt or progress update needs no reply.
 ```
 
-How it finds the sender: through the process tree, then `$TMUX_PANE` (only
-when `$TMUX` names the running server), then the only session in the same
-directory. When none of that works, `--from <session>` names it; the reply
-command in each message header includes it.
+### Teams and messages
 
-Delivery goes through the daemon (`POST /api/sessions/<session>/prompt`). A
-Claude Code with an inbox (`messagingSocketPath` in its session registry)
-gets the message there and reads it between steps. Otherwise the daemon types
-it, but only into the pane running the agent, with control characters
-filtered, and never while a permission card or question is open, the pane
-is in copy mode or the screen shows a dialog, since the Enter would answer
-it. It checks again just before the Enter. A message that cannot go now, or
-arrives while someone typed in that session less than 30 s ago, waits in a
-queue per session: in order, retried every 3 s, for at most 15 minutes
-(`prompt:` lines in the daemon log). When muxdeck is not reachable nothing
-is sent.
+Use the people button in the sidebar, then **New team**. Choose existing
+local sessions, one lead and any number of developers, reviewers and
+advisors up to 32 members in total. Each session belongs to at most one team.
+**Manual** lets the dashboard assign work. **Team** also lets the lead
+assign work, request reviews and broadcast to the roster. Both modes allow
+questions, direct messages and reports. Neither starts agents automatically.
+
+Saving is silent. **Brief team** sends each member its role and the commands
+to use. To hand over the lead, edit the team, change the two roles and save.
+Brief the team again to tell the agents. Finish or cancel pending work before
+changing the responsible member's role. Reviewers and advisors are instructed
+to report without editing. Roles govern the team protocol. File permissions,
+terminal access and the agents' own approval rules remain separate.
+
+In the dashboard choose **Assign** or **Review**, a session or **Auto**, and
+enter the task. The inbox includes all local agent messages. The overview
+shows the selected team's current work, reports and recent activity. A turn
+ending leaves the assignment open until the worker reports completion.
+Cancelling removes an outstanding assignment and unsent prompts. Interrupt
+any work already running in its terminal separately.
+
+Typical commands inside the agent sessions follow. Use actual IDs from the
+message header or `muxdeck-msg team`.
+
+```sh
+muxdeck-msg team
+muxdeck-msg assign @auto "Implement the date filter and add tests"
+muxdeck-msg review @auto "Check the date filter for time zone bugs"
+muxdeck-msg ask @lead "Which time zone should the report use?"
+muxdeck-msg ack <message-id>
+muxdeck-msg reply <message-id> "Use the project's local time zone"
+muxdeck-msg progress <task-id> "Filter ready, running tests"
+muxdeck-msg blocked <task-id> "Need the expected time zone"
+muxdeck-msg done <task-id> "Tests passed. See the diff in web/app.js"
+muxdeck-msg broadcast "Use local time throughout"
+```
+
+A member can have one open assignment. Progress and receipts update the
+board silently. In Team mode a blocker or completion goes to the current
+lead. In Manual mode, or when the lead is offline, it stays on the board.
+Use `muxdeck-msg send <session> "text"` when a session name is also a verb.
+
+### Models and benchmarks
+
+Open **Teams → Models** to set a preferred model for each skill. These are
+local, version-specific preferences for all teams. The initial choices are
+Opus 5.5 for coding, Fable 5.2 for complex problems and GPT-6.3 Astra for
+frontend and writing. Clear a field and save to let benchmarks decide.
+The list includes active model labels and versions in the downloaded data.
+
+```sh
+muxdeck-msg assign @auto --skill frontend "Build the navigation"
+muxdeck-msg assign @auto --skill coding --difficulty extreme "Diagnose the deadlock"
+muxdeck-msg review @auto --skill debugging "Review the fix"
+```
+
+Auto detects a skill with local English and Dutch keyword rules. Choices
+are `coding` (the fallback), `debugging`, `frontend`, `writing` and `complex`.
+The difficulty choices are `auto`, `normal`, `hard` and `extreme`. Hard and
+extreme coding or debugging jobs use the complex preference. Choosing a
+specific session bypasses model selection. No model is started or switched.
+
+After the availability and reserve checks, Auto prefers the selected
+version. Without a matching preference, it compares one metric only when
+all eligible candidates have a value. Otherwise, or on a tie, it uses
+quota and open work. The CLI and inbox show why it chose a session.
+
+| Skill | Data |
+| --- | --- |
+| Coding, debugging | [SWE-bench Verified](https://www.swebench.com/) resolved percentage, mini-SWE-agent runs only |
+| Complex | Artificial Analysis intelligence index via OpenRouter |
+| Frontend | Design Arena UI component Elo via OpenRouter |
+| Writing | Artificial Analysis multilingual index via OpenRouter |
+
+Intelligence, UI component ratings and multilingual ability are approximations
+for these tasks. In particular there is no direct score for Dutch web copy.
+For repeated runs of a model version muxdeck uses the best published score.
+Unknown versions stay unknown. A score never transfers to a new version.
+
+SWE-bench works without a key. For the other sources, use an
+[OpenRouter API key](https://openrouter.ai/settings/keys) in the daemon's
+`OPENROUTER_API_KEY` environment variable or store just the key in
+`~/.config/muxdeck/openrouter.key` (mode 600). The file is read on refresh,
+so you can press **Refresh scores** without restarting the daemon.
+The [OpenRouter data API](https://openrouter.ai/docs/cookbook/administration/data-api)
+receives only fixed leaderboard requests. No task text or session data is sent.
+
+The daemon checks for downloads at startup and hourly. It refreshes each
+source after 24 hours, retries failures on the next check and ignores cached
+scores older than seven days since download. Source dates and download times
+are shown separately where available. Cache and preference files are
+`benchmarks.json` and `model-preferences.json` beside `teams.json`.
+
+### Choosing an account
+
+Auto needs two recent readings from the Claude statusline or Codex watcher.
+Update both adapters together with the daemon. The reserve starts at 15%
+and is editable per team. Auto skips sessions that are working, asking for
+input, missing a finished-turn signal, already assigned or awaiting delivery.
+It considers developers for assignments and developers or reviewers for
+reviews. It prefers a reviewer on a tie.
+
+For each provider the daemon takes the most recent measurement per window,
+using the lower remaining percentage if timestamps tie. It ignores readings
+older than 30 minutes and windows past their reset. It assumes one local
+account per provider, shared across sessions and teams. The quota tie-breaker uses the
+smaller remaining percentage across five hours and seven days, minus the
+reserve, divided by one plus the number of open assignments on that
+provider. This estimates relative headroom, not the cost of a specific job.
+
+When no candidate has both readings above reserve, Auto declines the task.
+With incomplete data you can choose a member explicitly. A lead cannot
+assign a member at or below a known reserve. The dashboard can override
+that warning. Quota changes do not move a running task automatically.
+
+### Routing and recovery
+
+The Linux CLI sends structured commands through a private Unix socket at
+`$XDG_CONFIG_HOME/muxdeck/teams.sock` (default
+`~/.config/muxdeck/teams.sock`, override with `MUXDECK_TEAM_SOCKET`).
+It uses the usual daemon token. The daemon checks the peer process against
+tmux pane ancestry or a unique active Codex conversation matching
+`CODEX_THREAD_ID`. A conflicting `--from` is refused. Pane and directory
+hints alone grant no team role. Sessions use stable references across
+renames and muxdeck's explicit restore. A new session with a reused name
+does not inherit team membership.
+
+Team controls use the same trust boundary as the rest of the dashboard.
+Processes with the user's account or full daemon access are trusted.
+A role is not an OS sandbox. Agent messages never grant user approval.
+A free-form message through the legacy HTTP prompt endpoint is labelled
+unverified and cannot perform a team action.
+
+Messages are queued per recipient before either delivery route. Claude's
+inbox is preferred when the registry identifies the pane. Terminal delivery
+waits for recent typing, questions, permission dialogs and copy mode to
+clear. Queued work expires after 15 minutes. **Sent** records transport.
+**Acknowledged** records an explicit receipt, reply or assignment report.
+An ambiguous write or a daemon restart mid-send leaves **Uncertain**.
+Check the terminal before resending. A rejected inbox write never falls
+back to typing the same text.
+
+The private file `teams.json` beside `restore.json` contains rosters, tasks
+and message text in plaintext. Keep secrets out of messages. It retains
+the latest 300 messages and 100 tasks plus pending messages and open tasks.
+Queued agent messages survive daemon restarts. Terminal permission answers
+remain in memory only. If the recipient session ends, delivery fails.
+Restoring a session can recover the role and outstanding task, but cannot
+revive a failed message.
+
 
 `--new` passes the task through `~/.cache/muxdeck/tasks/<session>.txt`,
 which the start command reads and removes: tmux refuses commands over 16 KB.

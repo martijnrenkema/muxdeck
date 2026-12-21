@@ -180,7 +180,7 @@ statusline)
     def pct(k; lbl; icon; v; r; at):
       if v == null then empty else
         {key: k, value: "\(lbl) \(v | round)%\(r)"}
-        + (if at then {resets_at: (at | floor)} else {} end)
+        + (if at then {resets_at: (at | floor), observed_at: (now | floor)} else {} end)
         + (if icon then {icon: icon} else {} end)
         + (if v >= 90 then {color: "danger"} elif v >= 70 then {color: "warn"} else {} end)
       end;

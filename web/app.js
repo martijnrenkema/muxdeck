@@ -2137,13 +2137,14 @@ function agentPhase(s) {
   const a = s.agent;
   if (!a) return "";
   if (a.state === "working") return "working";
-  if (a.state === "waiting") return / is done /.test(a.note || "") ? "done" : "needs";
+  if (a.state === "waiting") return / is done /.test(a.note || "") ? (s.team?.task ? "paused" : "done") : "needs";
   return "idle";
 }
 
 const PHASES = {
   working: ["working", '<path d="M6 1.2a4.8 4.8 0 1 1-4.8 4.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'],
   needs: ["needs you", '<circle cx="6" cy="6" r="4" fill="currentColor"/>'],
+  paused: ["turn ended", '<path d="M4 2v8m4-8v8" stroke="currentColor" stroke-width="2"/>'],
   done: ["done", '<path d="M2.5 6.5 5 9l4.5-6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'],
   idle: ["idle", '<circle cx="6" cy="6" r="3.6" fill="none" stroke="currentColor" stroke-width="1.4"/>'],
 };
@@ -2326,6 +2327,13 @@ function sessionRow(s, attached) {
     detail.appendChild(q);
   }
 
+  if (s.team) {
+    const badge = document.createElement("span");
+    badge.className = "meta from";
+    badge.textContent = s.team.role + " · " + s.team.name;
+    badge.title = "Lead · " + (s.team.lead || "offline");
+    detail.appendChild(badge);
+  }
   if (s.from) {
     const from = document.createElement("span");
     from.className = "meta from";
@@ -2430,6 +2438,14 @@ function sessionRow(s, attached) {
     copy.append(ask, quick);
   }
 
+  if (s.team?.task) {
+    const task = document.createElement("span");
+    task.className = "detail team-task";
+    task.dataset.state = s.team.task.state;
+    task.textContent = s.team.task.state + " · " + s.team.task.text;
+    task.title = s.team.task.report || task.textContent;
+    copy.appendChild(task);
+  }
   if (s.subagents?.length) copy.appendChild(subagentList(s));
   if (s.tasks?.length) copy.appendChild(taskList(s));
   if (!s.remote) {

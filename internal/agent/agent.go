@@ -50,7 +50,8 @@ type Chip struct {
 	Color string `json:"color,omitempty"`
 	// ResetsAt is when the window behind the value resets (Unix seconds), so
 	// the sidebar can stop showing a used-up limit once it has reset.
-	ResetsAt int64 `json:"resets_at,omitempty"`
+	ObservedAt int64 `json:"observed_at,omitempty"`
+	ResetsAt   int64 `json:"resets_at,omitempty"`
 }
 
 func ValidState(s string) bool {

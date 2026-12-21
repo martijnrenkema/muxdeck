@@ -55,7 +55,9 @@ type Session struct {
 	Path     string    `json:"path,omitempty"`
 	// From is the session whose agent started this one (muxdeck-msg --new
 	// sets the @muxdeck-from option); empty for sessions a person made.
-	From string `json:"from,omitempty"`
+	From   string `json:"from,omitempty"`
+	Ref    string `json:"ref"` // team identity, including after explicit restore
+	Parent string `json:"-"`
 	// Quiet: alert when the session's output goes quiet (@muxdeck-quiet).
 	Quiet bool `json:"quiet,omitempty"`
 	// Output is when the current window last printed something (Unix s);
@@ -98,6 +100,28 @@ func SetQuiet(name string, on bool) error {
 	out, err := outputRetry("set-option", "-u", "-t", target, "@muxdeck-quiet")
 	if err != nil && !gone(out) {
 		return cmdErr("set-option", out, err)
+	}
+	return nil
+}
+
+var refRE = regexp.MustCompile(`^[0-9]+-[0-9]+$`)
+
+// RestoreRefs reconnects only a session explicitly restored from our snapshot.
+// Do not change Key, which is also used to locate uploads on disk.
+func RestoreRefs(name, ref, parent string) error {
+	if !ValidName(name) {
+		return ErrBadName
+	}
+	for opt, v := range map[string]string{"@muxdeck-ref": ref, "@muxdeck-parent": parent} {
+		if v == "" {
+			continue
+		}
+		if !refRE.MatchString(v) {
+			return errors.New("bad session reference")
+		}
+		if err := runRetry("set-option", "-t", "="+name+":", opt, v); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -212,7 +236,7 @@ func gone(out []byte) bool {
 // client runs outside tmux — exactly the daemon case.
 func List() ([]Session, error) {
 	out, err := outputRetry("list-sessions", "-F",
-		"#{session_windows}|#{session_created}|#{session_attached}|#{session_activity}|#{s/[^A-Za-z0-9_-]//:@muxdeck-from}|#{window_activity}|#{s/[^1]//:@muxdeck-quiet}|#{session_id}|#{session_name}")
+		"#{session_windows}|#{session_created}|#{session_attached}|#{session_activity}|#{s/[^A-Za-z0-9_-]//:@muxdeck-from}|#{window_activity}|#{s/[^1]//:@muxdeck-quiet}|#{session_id}|#{s/[^0-9-]//:@muxdeck-ref}|#{s/[^0-9-]//:@muxdeck-parent}|#{session_name}")
 	if err != nil {
 		msg := string(out)
 		if strings.Contains(msg, "no server running") || strings.Contains(msg, "error connecting to") {
@@ -222,8 +246,8 @@ func List() ([]Session, error) {
 	}
 	sessions := []Session{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		f := strings.SplitN(line, "|", 9)
-		if len(f) != 9 {
+		f := strings.SplitN(line, "|", 11)
+		if len(f) != 11 {
 			continue
 		}
 		windows, _ := strconv.Atoi(f[0])
@@ -231,8 +255,21 @@ func List() ([]Session, error) {
 		attached, _ := strconv.Atoi(f[2])
 		activity, _ := strconv.ParseInt(f[3], 10, 64)
 		output, _ := strconv.ParseInt(f[5], 10, 64)
-		sessions = append(sessions, Session{Name: f[8], From: f[4], Windows: windows, Created: time.Unix(created, 0),
+		sessions = append(sessions, Session{Name: f[10], Ref: f[8], Parent: f[9], From: f[4], Windows: windows, Created: time.Unix(created, 0),
 			Attached: attached, Activity: activity, Output: output, Quiet: f[6] == "1", id: f[7]})
+	}
+	refs := map[string]string{}
+	for i := range sessions {
+		x := &sessions[i]
+		if !refRE.MatchString(x.Ref) {
+			x.Ref = x.Key()
+		}
+		refs[x.Ref] = x.Name
+	}
+	for i := range sessions {
+		if parent := sessions[i].Parent; parent != "" {
+			sessions[i].From = refs[parent]
+		}
 	}
 	if ctx := contexts(); ctx != nil {
 		for i, sess := range sessions {

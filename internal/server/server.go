@@ -63,6 +63,8 @@ type Server struct {
 	convs    map[string]convInfo // session → conversation its agent hooks reported
 	quiet    quietWatch
 	prompts  promptQueue
+	board    teamBoard
+	models   modelRegistry
 	repos    *repoCache
 	ports    *portCache
 	remotes  *remote.Manager
@@ -102,6 +104,10 @@ func New(static fs.FS, token string, foldCase bool, remotes *remote.Manager, mus
 	s.mux.HandleFunc("POST /api/sessions/{name}/subagents/{id}/message", s.auth(s.handleSubagentMessage))
 	s.mux.HandleFunc("POST /api/sessions/{name}/prompt", s.auth(s.handlePrompt))
 	s.mux.HandleFunc("POST /api/sessions/{name}/quiet", s.auth(s.handleQuiet))
+	s.mux.HandleFunc("GET /api/teams/models", s.auth(s.handleModels))
+	s.mux.HandleFunc("POST /api/teams/models", s.auth(s.handleModels))
+	s.mux.HandleFunc("GET /api/teams", s.auth(s.handleTeams))
+	s.mux.HandleFunc("POST /api/teams", s.auth(s.handleTeamControl))
 	s.mux.HandleFunc("GET /api/projects", s.auth(s.handleProjects))
 	s.mux.HandleFunc("POST /api/agent/blocked", s.auth(s.handleBlockedReport))
 	s.mux.HandleFunc("POST /api/agent/blocked/{id}", s.auth(s.handleBlockedAnswer))
@@ -442,6 +448,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 
 	type listEntry struct {
 		tmux.Session
+		Team *teamBadge `json:"team,omitempty"`
 		repoState
 		// Ports the session's process tree is listening on, resolved out of
 		// band; absent until the first refresh lands.
@@ -456,9 +463,10 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		// Actions auto mode blocked, not yet answered.
 		Blocked []*blockedAction `json:"blocked,omitempty"`
 	}
+	badges := s.board.badges(sessions)
 	out := make([]listEntry, len(sessions))
 	for i, sess := range sessions {
-		out[i] = listEntry{Session: sess, repoState: s.repos.state(sess.Path), Ports: listening[sess.Name]}
+		out[i] = listEntry{Team: badges[sess.Ref], Session: sess, repoState: s.repos.state(sess.Path), Ports: listening[sess.Name]}
 		if st, ok := s.agents.Get(sess.Name); ok {
 			out[i].Agent = &st
 		}

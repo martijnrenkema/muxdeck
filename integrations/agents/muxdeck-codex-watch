@@ -22,6 +22,7 @@ notification). Once the question is gone, the log's state applies again.
 Linux only (reads /proc). Env: MUXDECK_URL (default http://127.0.0.1:8300),
 MUXDECK_TOKEN (falls back to MUXDECK_TOKEN= in ~/.config/muxdeck/env).
 """
+from datetime import datetime
 import json
 import os
 import subprocess
@@ -248,6 +249,7 @@ class Log:
         self.aborted = False
         self.ctx = self.rl5 = self.rl7 = None
         self.reset5 = self.reset7 = None
+        self.observed = {}
 
     def read(self):
         try:
@@ -288,6 +290,13 @@ class Log:
                         self.ctx = 100 * last / win
                     rl = p.get("rate_limits") or {}
                     prim, sec = rl.get("primary") or {}, rl.get("secondary") or {}
+                    for label, window in (("5h", prim), ("7d", sec)):
+                        if "used_percent" in window:
+                            try:
+                                stamp = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00"))
+                                self.observed[label] = int(stamp.timestamp())
+                            except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                                self.observed.pop(label, None)
                     self.rl5 = prim.get("used_percent", self.rl5)
                     self.rl7 = sec.get("used_percent", self.rl7)
                     self.reset5 = prim.get("resets_at", self.reset5)
@@ -303,6 +312,8 @@ class Log:
             if v is None:
                 continue
             c = {"key": key, "value": f"{lbl} {round(v)}%{reset_at(at, day)}"}
+            if lbl in self.observed:
+                c["observed_at"] = self.observed[lbl]
             if at:
                 c["resets_at"] = int(at)
             if icon:

@@ -31,6 +31,8 @@ import (
 // sessions in it, takes sessions away.
 
 type savedSession struct {
+	Ref    string    `json:"ref,omitempty"`
+	Parent string    `json:"parent,omitempty"`
 	Name   string    `json:"name"`
 	Dir    string    `json:"dir"`
 	Agent  string    `json:"agent,omitempty"`  // claude-code or codex
@@ -239,7 +241,7 @@ func (s *Server) snapshotSessions() {
 	alive := map[string]bool{}
 	for _, sess := range sessions {
 		alive[sess.Name] = true
-		sv := savedSession{Name: sess.Name, Dir: sess.Path, Quiet: sess.Quiet, Seen: now}
+		sv := savedSession{Ref: sess.Ref, Parent: sess.Parent, Name: sess.Name, Dir: sess.Path, Quiet: sess.Quiet, Seen: now}
 		if agent, conv, dir := s.conversation(sess.Name); conv != "" {
 			sv.Agent, sv.Resume = agent, conv
 			if dir != "" {
@@ -329,7 +331,7 @@ func sameSessions(a, b []savedSession) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].Name != b[i].Name || a[i].Dir != b[i].Dir || a[i].Agent != b[i].Agent || a[i].Resume != b[i].Resume || a[i].Quiet != b[i].Quiet {
+		if a[i].Ref != b[i].Ref || a[i].Parent != b[i].Parent || a[i].Name != b[i].Name || a[i].Dir != b[i].Dir || a[i].Agent != b[i].Agent || a[i].Resume != b[i].Resume || a[i].Quiet != b[i].Quiet {
 			return false
 		}
 	}
@@ -417,6 +419,9 @@ func restoreSession(x savedSession) error {
 		dir = ""
 	}
 	if err := tmux.NewIn(x.Name, dir); err != nil {
+		return err
+	}
+	if err := tmux.RestoreRefs(x.Name, x.Ref, x.Parent); err != nil {
 		return err
 	}
 	if x.Quiet {

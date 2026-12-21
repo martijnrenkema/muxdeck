@@ -111,7 +111,7 @@ func (t *Tracker) DiscoverClaude(panes map[string][]int) []Live {
 		if live.ProcStart != "" && procStart(live.PID) != live.ProcStart {
 			continue
 		}
-		session := ancestorPane(live.PID, paneOf)
+		session := AncestorPane(live.PID, paneOf)
 		if session == "" {
 			continue
 		}
@@ -169,8 +169,8 @@ func (t *Tracker) claudeTranscript(id string) string {
 	return m[0]
 }
 
-// ancestorPane walks up from pid until it meets a pane's shell.
-func ancestorPane(pid int, paneOf map[int]string) string {
+// AncestorPane walks up from pid until it meets a pane's shell.
+func AncestorPane(pid int, paneOf map[int]string) string {
 	for i := 0; i < 32 && pid > 1; i++ {
 		if name, ok := paneOf[pid]; ok {
 			return name
