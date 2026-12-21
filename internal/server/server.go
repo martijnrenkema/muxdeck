@@ -86,7 +86,7 @@ func (s *Server) SetPush(m *push.Manager) { s.push = m }
 
 func New(static fs.FS, token string, foldCase bool, remotes *remote.Manager, mushruns *mushrun.Manager, relaym *relay.Manager, cloudm *cloud.Manager, powerm *power.Manager) *Server {
 	s := &Server{mux: http.NewServeMux(), token: token, foldCase: foldCase, agents: agent.NewStore(), subs: newSubagentTracker(), repos: newRepoCache(), ports: newPortCache(), remotes: remotes, mushruns: mushruns, relaym: relaym, cloudm: cloudm, powerm: powerm}
-	s.mux.Handle("/", http.FileServerFS(static))
+	s.mux.Handle("/", &staticFiles{src: static})
 	s.mux.HandleFunc("POST /api/login", s.handleLogin)
 	s.mux.HandleFunc("GET /api/sessions", s.auth(s.handleList))
 	s.mux.HandleFunc("POST /api/sessions", s.auth(s.handleCreate))
@@ -972,6 +972,11 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 				s.powerm.Release(viewer)
 			}
 			s.watch.set(name, viewer, msg.Data == "active")
+		case "ping":
+			// The page asks whether this socket still carries anything: a
+			// phone that slept or changed networks keeps showing a dead one
+			// as open.
+			send(websocket.TextMessage, []byte(`{"type":"pong"}`))
 		}
 	}
 }

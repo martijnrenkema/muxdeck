@@ -1,0 +1,11 @@
+{
+  "name": "muxdeck-mobile-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node mobile.test.mjs"
+  },
+  "devDependencies": {
+    "puppeteer": "^24.0.0"
+  }
+}

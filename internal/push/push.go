@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -75,7 +76,11 @@ type Message struct {
 type state struct {
 	VAPID string         `json:"vapid_private"`
 	Subs  []Subscription `json:"subscriptions"`
+	Gone  []string       `json:"gone,omitempty"`
 }
+
+// ErrGone: the push service has said before that this endpoint is no more.
+var ErrGone = errors.New("the push service dropped this subscription; make a new one")
 
 type Manager struct {
 	path    string
@@ -85,6 +90,7 @@ type Manager struct {
 	mu   sync.Mutex
 	key  *ecdsa.PrivateKey
 	subs []Subscription
+	gone []string // endpoints the push service dropped, newest last
 }
 
 // Open loads or creates the key and subscription file. The VAPID key is
@@ -120,7 +126,7 @@ func Open(path, subject string) (*Manager, error) {
 			return nil, err
 		}
 	}
-	m.subs = st.Subs
+	m.subs, m.gone = st.Subs, st.Gone
 	if err := m.save(); err != nil {
 		return nil, err
 	}
@@ -132,7 +138,7 @@ func (m *Manager) save() error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(state{VAPID: b64.EncodeToString(der), Subs: m.subs}, "", "  ")
+	data, err := json.MarshalIndent(state{VAPID: b64.EncodeToString(der), Subs: m.subs, Gone: m.gone}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -211,6 +217,9 @@ func (m *Manager) Subscribe(sub Subscription) error {
 	sub.Added = time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if slices.Contains(m.gone, sub.Endpoint) {
+		return ErrGone
+	}
 	kept := m.subs[:0]
 	for _, s := range m.subs {
 		if s.Endpoint != sub.Endpoint {
@@ -243,6 +252,22 @@ func (m *Manager) Unsubscribe(endpoint string) error {
 	return m.save()
 }
 
+// drop removes a subscription for good. A browser can go on handing out one
+// that its push service no longer knows: signed up again on every page load,
+// it would be lost again on every next message, and the device would never
+// hear anything. Remembered, it is refused, and the page makes a new one.
+func (m *Manager) drop(endpoint string) {
+	m.mu.Lock()
+	if !slices.Contains(m.gone, endpoint) {
+		m.gone = append(m.gone, endpoint)
+	}
+	if n := len(m.gone); n > 50 {
+		m.gone = m.gone[n-50:]
+	}
+	m.mu.Unlock()
+	m.Unsubscribe(endpoint)
+}
+
 // Send delivers msg to every subscription in the background. A push service
 // answering 404 or 410 has dropped the subscription for good, so it goes.
 func (m *Manager) Send(msg Message) {
@@ -261,7 +286,7 @@ func (m *Manager) Send(msg Message) {
 				log.Printf("push: %s: %v", host(sub.Endpoint), err)
 			case status == http.StatusNotFound || status == http.StatusGone:
 				log.Printf("push: %s: subscription gone, removing", host(sub.Endpoint))
-				m.Unsubscribe(sub.Endpoint)
+				m.drop(sub.Endpoint)
 			case status >= 300:
 				log.Printf("push: %s: status %d", host(sub.Endpoint), status)
 			}

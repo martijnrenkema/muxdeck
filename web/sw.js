@@ -1,45 +1,57 @@
-// Minimal service worker: makes muxdeck installable as a PWA and keeps the
-// shell loadable. Network-first so deploys are never masked by stale caches;
-// the app is useless offline anyway (it needs a live WebSocket).
-const CACHE = "muxdeck-v9";
+// Service worker: makes muxdeck installable as a PWA and serves the app's own
+// files from a cache, so a start does not wait for the network. That matters
+// most on a phone, which throws the app out of memory and starts it again on
+// a connection that is still coming up.
+//
+// The daemon puts a hash over all web files in place of the mark below. A new
+// build therefore is a new service worker, which fetches the whole set before
+// it takes over: never a mix of versions. app.js then loads the new page.
+const CACHE = "muxdeck-__BUILD__";
 const ASSETS = [
   "/",
   "/style.css",
   "/app.js",
   "/teams.js",
   "/manifest.webmanifest",
+  "/icons/icon-192.png",
+  "/icons/apple-touch-icon.png",
   "/vendor/xterm.js",
   "/vendor/xterm.css",
   "/vendor/addon-fit.js",
   "/vendor/addon-search.js",
   "/vendor/addon-web-links.js",
+  "/vendor/addon-unicode11.js",
+  "/vendor/addon-webgl.js",
+  "/vendor/marked.min.js",
+  "/vendor/purify.min.js",
 ];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)));
-  self.skipWaiting();
+  e.waitUntil((async () => {
+    const got = await Promise.all(ASSETS.map(async (url) => {
+      const res = await fetch(url, { cache: "no-cache" });
+      // A redirect is some proxy's sign-in page, not the app.
+      if (!res.ok || res.redirected) throw new Error(`${url}: ${res.status}`);
+      return [url, res];
+    }));
+    const c = await caches.open(CACHE);
+    await Promise.all(got.map(([url, res]) => c.put(url, res)));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener("activate", (e) => {
-  e.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
-    )
-  );
-  self.clients.claim();
+  e.waitUntil((async () => {
+    for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.pathname.startsWith("/api/")) return;
+  if (e.request.method !== "GET" || url.origin !== location.origin || !ASSETS.includes(url.pathname)) return;
   e.respondWith(
-    fetch(e.request)
-      .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copy));
-        return res;
-      })
-      .catch(() => caches.match(e.request))
+    caches.open(CACHE).then((c) => c.match(url.pathname)).then((hit) => hit || fetch(e.request))
   );
 });
 

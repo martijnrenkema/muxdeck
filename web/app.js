@@ -324,6 +324,12 @@ document.addEventListener("keydown", (e) => {
 
 // --- panes ---
 
+const TOUCH = matchMedia("(pointer: coarse)").matches;
+
+// Reconnecting: the wait before each next try, and how long each may take.
+const RETRY_DELAYS = [150, 300, 500, 800, 1500, 3000, 6000, 10000, 15000];
+const CONNECT_LIMITS = [2500, 2500, 3500, 3500, 5000, 5000, 8000, 10000];
+
 let panes = [];
 
 // --- ws freeze hunt: socket forensics, shipped to the daemon log ---
@@ -386,6 +392,7 @@ class Pane {
           <button class="p-find" title="find in scrollback">find</button>
           <button class="p-quiet" hidden title="notify me when this session stops printing (a build, a deploy, a job over SSH)">${icon("bell")}</button>
           <button class="p-mouse" hidden title="tmux mouse mode: wheel/touch scrolls the session instead of the page">mouse</button>
+          <button class="p-right" hidden title="right arrow: takes the suggestion in the input" aria-label="right arrow">&rarr;</button>
           <button class="p-keys" hidden title="show or hide the key bar">keys</button>
           <button class="p-refresh" hidden title="refresh view">${icon("refresh")}</button>
           <button class="p-close" title="close pane">${icon("x")}</button>
@@ -402,6 +409,10 @@ class Pane {
         <div class="pane-term"></div>
         <div class="pane-view" hidden></div>
         <div class="pane-msg">select or create a session</div>
+        <div class="suggest" hidden>
+          <button class="s-take" title="put the suggestion in the input">&rarr; accept</button>
+          <button class="s-send" title="put the suggestion in the input and send it">send</button>
+        </div>
       </div>`;
 
     this.el.addEventListener("pointerdown", () => setFocus(this));
@@ -443,6 +454,17 @@ class Pane {
       applyKeybarPref();
     });
     syncKeysButtons(this.el);
+    this.el.querySelector(".p-right").addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      this.send("\x1b[C");
+    });
+    for (const [cls, submit] of [[".s-take", false], [".s-send", true]]) {
+      this.el.querySelector(cls).addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.takeSuggestion(submit);
+      });
+    }
     this.el.querySelector(".p-refresh").addEventListener("click", () => this.refreshView());
     this.view = null;
     this.viewTimer = null;
@@ -767,13 +789,9 @@ class Pane {
     // WebGL renderer (must load after open): draws box/block glyphs itself
     // via customGlyphs, avoiding the DOM renderer's font-metric seams.
     // Falls back to the DOM renderer wherever a context isn't available.
-    try {
-      const gl = new WebglAddon.WebglAddon();
-      gl.onContextLoss(() => gl.dispose());
-      this.term.loadAddon(gl);
-    } catch (e) {
-      console.warn("muxdeck: WebGL unavailable, falling back to DOM renderer", e);
-    }
+    this.glLost = 0;
+    this.loadGl();
+    if (TOUCH) this.term.onRender(() => this.watchSuggestion());
     // Clipboard writes need transient activation, so copy at gesture end
     // rather than on every selection change.
     // The mount outlives every terminal made in it (one per attach), so its
@@ -787,6 +805,120 @@ class Pane {
     this.bindIme(mount);
     this.fit.fit();
     if (!loginShown()) this.term.focus();
+  }
+
+  loadGl() {
+    this.gl = null;
+    try {
+      const gl = new WebglAddon.WebglAddon();
+      gl.onContextLoss(() => {
+        gl.dispose();
+        if (this.gl !== gl) return;
+        this.gl = null;
+        this.glLost++;
+        wsdbg.log("gl-lost", { s: this.session, n: this.glLost });
+      });
+      this.term.loadAddon(gl);
+      this.gl = gl;
+    } catch (e) {
+      console.warn("muxdeck: WebGL unavailable, falling back to DOM renderer", e);
+    }
+  }
+
+  // A phone takes the graphics context away from an app in the background.
+  // The terminal then carries on with the slow DOM renderer; back on screen
+  // it gets a new context, unless this keeps happening.
+  restoreGl() {
+    if (this.term && !this.gl && this.glLost && this.glLost < 6) this.loadGl();
+  }
+
+  // --- suggestions: Claude Code proposes a next prompt in grey in its empty
+  // input, and fish or zsh the rest of a command. The right arrow takes it,
+  // a key phone keyboards do not have. While one is on screen, two buttons
+  // sit just above it: take it, or take it and send it.
+
+  // The grey text that starts at the cursor, or "".
+  ghostText() {
+    const t = this.term;
+    const b = t?.buffer.active;
+    const line = b && b.viewportY === b.baseY && b.getLine(b.baseY + b.cursorY);
+    if (!line) return "";
+    const agent = this.el.querySelector(".pane-tile").dataset.agent;
+    const before = line.translateToString(false, 0, b.cursorX);
+    // Codex and Gemini show a grey hint there too, but one no key takes.
+    const claude = /\u276f\s*$/.test(before);
+    if (agent ? agent !== "claude" || !claude : !before.trim()) return "";
+    let text = "";
+    for (let x = b.cursorX; x < t.cols; x++) {
+      const c = line.getCell(x);
+      if (!c.getWidth()) continue; // second half of a wide character
+      const ch = c.getChars() || " ";
+      if (ch !== " " && !c.isDim() && !(c.isFgPalette() && c.getFgColor() === 8)) return "";
+      text += ch;
+    }
+    text = text.trim();
+    // The example in a new session's input is not a suggestion either.
+    return text.length < 2 || /^Try "/.test(text) ? "" : text;
+  }
+
+  watchSuggestion() {
+    if (this.suggestTimer) return;
+    this.suggestTimer = setTimeout(() => {
+      this.suggestTimer = 0;
+      this.showSuggestion();
+    }, 120);
+  }
+
+  showSuggestion() {
+    const box = this.el.querySelector(".suggest");
+    const up = !this.view && this.ws?.readyState === WebSocket.OPEN;
+    this.suggestion = up && !this.selectView ? this.ghostText() : "";
+    box.hidden = !this.suggestion;
+    if (box.hidden) return;
+    const screen = this.term.element.querySelector(".xterm-screen").getBoundingClientRect();
+    const body = this.el.querySelector(".pane-body").getBoundingClientRect();
+    const row = screen.height / this.term.rows;
+    const top = screen.top - body.top + this.term.buffer.active.cursorY * row;
+    // Above the input; under it when there is no room above.
+    const y = top - box.offsetHeight - 4;
+    box.style.top = `${Math.round(y >= 0 ? y : top + row + 4)}px`;
+  }
+
+  takeSuggestion(submit) {
+    const text = this.suggestion, term = this.term;
+    if (!text) return;
+    this.el.querySelector(".suggest").hidden = true;
+    this.send("\x1b[C");
+    if (!submit) return;
+    // Enter goes out once the text stands in the input as typed text. Sent
+    // along with the arrow it could arrive first, on an empty input. If the
+    // text does not show up, nothing is sent and it is up to the user.
+    const until = Date.now() + 3000;
+    const check = () => {
+      if (this.term !== term || Date.now() > until) return;
+      if (!this.ghostText() && this.typedNearCursor(text)) this.send("\r");
+      else setTimeout(check, 50);
+    };
+    setTimeout(check, 50);
+  }
+
+  // Whether text (its start: it may wrap) stands at or just above the cursor
+  // in anything but grey.
+  typedNearCursor(text) {
+    const b = this.term.buffer.active;
+    const head = [...text].slice(0, 12).join("").trim();
+    for (let y = b.cursorY; y >= Math.max(0, b.cursorY - 8); y--) {
+      const line = b.getLine(b.baseY + y);
+      const cells = [];
+      for (let x = 0; line && x < this.term.cols; x++) {
+        const c = line.getCell(x);
+        if (c.getWidth()) cells.push([c.getChars() || " ", c.isDim()]);
+      }
+      for (let i = 0; i < cells.length; i++) {
+        if (cells.slice(i, i + [...head].length).map((c) => c[0]).join("") === head) return !cells[i][1];
+      }
+    }
+    return false;
   }
 
   // xterm.js reads a software keyboard by comparing its hidden textarea
@@ -1192,14 +1324,18 @@ class Pane {
     // does not open in time with a fresh one.
     this.clearConnectTimers();
     this.slowTimer = setTimeout(() => {
-      if (this.ws === ws && ws.readyState === WebSocket.CONNECTING) this.msg("connecting… (tap to retry now)");
-    }, 1500);
-    const limit = Math.min(10000, 4000 + 2000 * (this.connectAttempts || 0));
+      if (this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+      this.msg("connecting… (tap to retry now)");
+      this.startProbing();
+    }, 1000);
+    // Short at first: on a path that was down when the socket started, a new
+    // one gets through sooner than the old one's next TCP retransmit.
+    const limit = CONNECT_LIMITS[Math.min(this.connectAttempts || 0, CONNECT_LIMITS.length - 1)];
     this.connectTimer = setTimeout(() => {
       if (this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
       wsdbg.log("connect-timeout", { s: name, ms: limit });
       this.connectAttempts = (this.connectAttempts || 0) + 1;
-      ws.onclose = null;
+      ws.onclose = ws.onerror = null;
       try { ws.close(); } catch {}
       this.ws = null;
       if (this.session !== name || this.deliberate) return;
@@ -1210,34 +1346,48 @@ class Pane {
       if (this.ws !== ws) { try { ws.close(); } catch {} return; }
       this.clearConnectTimers();
       this.connectAttempts = 0;
-      this.retries = 0;
+      // Not at once: a session whose attach fails right after the open would
+      // be retried at the shortest delay for ever.
+      this.stableTimer = setTimeout(() => { if (this.ws === ws) this.retries = this.probeConnects = 0; }, 3000);
+      this.stopProbing();
       this.lastRx = Date.now();
-      wsdbg.log("open", { s: name });
+      wsdbg.log("open", { s: name, ms: Date.now() - this.connectStarted });
       this.msg("");
+      this.setOffline(false);
       // The previous tmux client's stream may have been cut anywhere: inside
       // an escape sequence, with a scroll region or colours still set. The
       // new client repaints everything, but onto that leftover state its
       // paint landed wrong — doubled and misplaced text after switching
-      // devices. A full reset first gives it the blank terminal it assumes.
-      this.term.write("\x1bc");
-      try { this.term.clearTextureAtlas(); } catch {}
+      // devices. A full reset first gives it the blank terminal it assumes,
+      // but only with the first output, so the old screen stays until then.
+      let fresh = true;
+      ws.onmessage = (e) => {
+        if (this.ws !== ws) return;
+        this.lastRx = Date.now();
+        if (e.data instanceof ArrayBuffer) {
+          if (fresh) {
+            fresh = false;
+            this.term.write("\x1bc");
+            try { this.term.clearTextureAtlas(); } catch {}
+          }
+          this.term.write(new Uint8Array(e.data));
+          return;
+        }
+        try {
+          const m = JSON.parse(e.data);
+          if (m.type === "hb") { this.hbSeen = true; return; }
+          if (m.type === "pong") { this.canPing = true; this.pongAt = Date.now(); return; }
+          if (m.type === "error") this.term.write(`\r\n[muxdeck] ${m.data}\r\n`);
+        } catch {}
+      };
+      // An older daemon on a remote does not answer: then canPing stays off.
+      this.canPing = false;
+      this.pongAt = 0;
+      ws.send('{"type":"ping"}');
       this.sendResize(true);
       this.flushPendingInput();
       this.startPresence();
       refreshSessions();
-    };
-    ws.onmessage = (e) => {
-      if (this.ws !== ws) return;
-      this.lastRx = Date.now();
-      if (e.data instanceof ArrayBuffer) {
-        this.term.write(new Uint8Array(e.data));
-        return;
-      }
-      try {
-        const m = JSON.parse(e.data);
-        if (m.type === "hb") { this.hbSeen = true; return; }
-        if (m.type === "error") this.term.write(`\r\n[muxdeck] ${m.data}\r\n`);
-      } catch {}
     };
     ws.onerror = () => wsdbg.log("error", { s: name, rs: ws.readyState });
     ws.onclose = (e) => {
@@ -1260,12 +1410,34 @@ class Pane {
     });
     clearTimeout(this.retryTimer);
     if (this.ws) {
-      this.ws.onclose = null;
+      this.ws.onclose = this.ws.onerror = null;
       try { this.ws.close(); } catch {}
       this.ws = null;
     }
     this.msg("");
+    this.setOffline(true);
     this.connect();
+  }
+
+  // Asks the daemon for a sign of life over the socket itself, and replaces
+  // the socket when none comes in time.
+  verify(ms) {
+    const ws = this.ws, at = Date.now();
+    if (this.verifying === ws) return;
+    this.verifying = ws;
+    try { ws.send('{"type":"ping"}'); } catch {}
+    setTimeout(() => {
+      if (this.verifying === ws) this.verifying = null;
+      if (this.ws !== ws || this.pongAt >= at || document.hidden) return;
+      wsdbg.log("ping-lost", { s: this.session, ms });
+      this.forceReconnect();
+    }, ms);
+  }
+
+  // The dot in the pane's head while the terminal shows an old screen.
+  setOffline(on) {
+    this.el.classList.toggle("offline", on);
+    this.showSuggestion();
   }
 
   // The backoff counters restart too: failures while the page was hidden or
@@ -1273,12 +1445,23 @@ class Pane {
   // were, a phone back from Wi-Fi to 5G whose first try fails (the network
   // is not usable yet in the first moment) waited 15s for the next one,
   // and a tap on the session was the faster way back.
-  static resumeAll(awayMs) {
+  // Sockets started after `since` belong to the present and are left alone.
+  static resumeAll(awayMs, since = Date.now() - 1000) {
     for (const p of panes) {
+      p.restoreGl();
       if (!p.session) continue;
-      p.retries = 0;
+      p.retries = p.probeConnects = 0;
       p.connectAttempts = 0;
-      if (!p.alive() || awayMs > 15000) p.forceReconnect();
+      p.stopProbing(); // its 15 seconds start again too
+      if (!p.alive()) { p.forceReconnect(); continue; }
+      if (p.connectStarted >= since) continue;
+      // Something came in not long ago (the heartbeat is every 25s), so the
+      // socket may well be fine: ask it, instead of redrawing everything.
+      const open = p.ws.readyState === WebSocket.OPEN;
+      if (open && p.canPing && awayMs !== Infinity && Date.now() - p.lastRx < 30000) {
+        p.verify(1200);
+        try { p.term.refresh(0, p.term.rows - 1); } catch {}
+      } else if (!open || awayMs > 15000) p.forceReconnect();
     }
   }
 
@@ -1286,45 +1469,106 @@ class Pane {
     return this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING);
   }
 
-  async scheduleReconnect() {
+  scheduleReconnect() {
     const name = this.session;
+    clearTimeout(this.retryTimer);
+    this.setOffline(true);
     // A hidden page is not looked at, and a phone drops the new socket again
     // within seconds: each try only grew the backoff. Becoming visible
     // reconnects (resumeAll).
     if (document.hidden) {
-      clearTimeout(this.retryTimer);
+      this.stopProbing();
       this.msg("disconnected (tap to retry now)");
       return;
     }
-    try {
-      // List the host the session actually lives on — checking a remote
-      // key against the local list would declare it dead on any blip.
-      // Bounded: on a network that is still coming up this request can hang
-      // for half a minute, and the retry below waited for it.
-      const i = name.indexOf(":");
-      const listPath = i < 0 ? "/api/sessions" : `/api/remotes/${encodeURIComponent(name.slice(0, i))}/proxy/sessions`;
-      const sessions = await api(listPath, AbortSignal.timeout ? { signal: AbortSignal.timeout(4000) } : {});
-      if (!sessions.some((s) => s.name === name.slice(i + 1))) {
-        this.detach();
-        this.msg("session ended");
-        refreshSessions();
-        return;
-      }
-    } catch {} // server unreachable: keep retrying
     // Logged out: retrying only piles up 401s; login reconnects every pane.
     if (loginShown()) { this.msg(""); return; }
-    // A resume may have reconnected while the session list was in flight;
-    // the banner would then sit over a live terminal.
-    if (this.session !== name || this.alive()) return;
-    const delay = Math.min(15000, 1000 * 2 ** this.retries++);
-    this.msg(`disconnected — retrying in ${Math.round(delay / 1000)}s (tap to retry now)`);
-    clearTimeout(this.retryTimer);
+    // The first tries come quickly: right after a phone wakes, the network
+    // refuses everything for a moment and then works.
+    const delay = RETRY_DELAYS[Math.min(this.retries++, RETRY_DELAYS.length - 1)];
+    this.msg(delay < 1000 ? "" : `disconnected — retrying in ${Math.round(delay / 1000)}s (tap to retry now)`);
     this.retryTimer = setTimeout(() => {
-      if (this.session === name && !this.alive()) this.connect();
+      if (this.session !== name || this.alive()) return;
+      if (document.hidden) this.msg("disconnected (tap to retry now)");
+      else this.connect();
     }, delay);
+    this.startProbing();
+  }
+
+  // While this pane has no connection it asks the daemon for its sessions.
+  // The answer tells two things: whether the session still exists, and that
+  // the way to the daemon is open, so that there is no point in sitting out a
+  // delay or waiting for a socket that was started before it was. Twice a
+  // second for the first 15 seconds, when a waking phone gets its network
+  // back; after that once per retry.
+  startProbing() {
+    if (this.probeTimer) return;
+    if (this.probeUntil === undefined) this.probeUntil = Date.now() + 15000;
+    this.probe();
+    if (Date.now() > this.probeUntil) return;
+    this.probeTimer = setInterval(() => {
+      if (document.hidden || !this.session || Date.now() > this.probeUntil) {
+        clearInterval(this.probeTimer);
+        this.probeTimer = null;
+      } else this.probe();
+    }, 500);
+  }
+
+  stopProbing() {
+    clearInterval(this.probeTimer);
+    this.probeTimer = null;
+    this.probeUntil = undefined;
+  }
+
+  async probe() {
+    const name = this.session;
+    // Overlapping, as one that was sent into the void takes 2s to give up.
+    if (!name || (this.probes || 0) >= 3) return;
+    this.probes = (this.probes || 0) + 1;
+    const started = Date.now();
+    // List the host the session actually lives on — checking a remote
+    // key against the local list would declare it dead on any blip.
+    const i = name.indexOf(":");
+    const path = i < 0 ? "/api/sessions" : `/api/remotes/${encodeURIComponent(name.slice(0, i))}/proxy/sessions`;
+    let sessions = null;
+    try {
+      sessions = await api(path, AbortSignal.timeout ? { signal: AbortSignal.timeout(2000) } : {});
+    } catch {} // unreachable, or logged out: the retry sorts it out
+    this.probes--;
+    if (this.session !== name || document.hidden || this.ws?.readyState === WebSocket.OPEN) return;
+    if (loginShown()) {
+      this.stopProbing();
+      clearTimeout(this.retryTimer);
+      this.msg("");
+      return;
+    }
+    if (!sessions) return;
+    if (!sessions.some((s) => s.name === name.slice(i + 1))) {
+      this.detach();
+      this.msg("session ended");
+      refreshSessions();
+      return;
+    }
+    if (!this.alive()) {
+      // Not for ever: a session that is listed but cannot be attached to
+      // still has to back off.
+      this.probeConnects = (this.probeConnects || 0) + 1;
+      if (this.probeConnects > 4) return;
+      clearTimeout(this.retryTimer);
+      this.connect();
+      return;
+    }
+    // A socket needs a few round trips where this took one or a few, so only
+    // one that is far behind is stuck.
+    const age = Date.now() - this.connectStarted;
+    if (age > Math.max(600, 6 * (Date.now() - started))) {
+      wsdbg.log("connect-stuck", { s: name, ms: age });
+      this.forceReconnect();
+    }
   }
 
   clearConnectTimers() {
+    clearTimeout(this.stableTimer);
     clearTimeout(this.slowTimer);
     clearTimeout(this.connectTimer);
   }
@@ -1376,6 +1620,7 @@ class Pane {
     this.deliberate = true;
     this.pendingInput = "";
     this.stopPresence();
+    this.stopProbing();
     clearTimeout(this.retryTimer);
     this.clearConnectTimers();
     this.connectAttempts = 0;
@@ -1393,6 +1638,7 @@ class Pane {
     this.session = null;
     this.retries = 0;
     this.deliberate = false;
+    this.setOffline(false);
     this.toggleFind(false);
     this.el.querySelector(".p-mouse").hidden = true;
     if (!reattaching) {
@@ -1411,6 +1657,7 @@ class Pane {
       slot.replaceChildren(agentTile(s.agent?.agent));
       slot.dataset.agent = agent;
       slot.hidden = false;
+      if (TOUCH) this.watchSuggestion(); // which agent decides what counts as one
     }
   }
 
@@ -1424,6 +1671,9 @@ class Pane {
     if (!passive) this.imeMark?.();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: "input", data }));
+      // Typing into a socket that has been quiet: find out now whether it is
+      // dead, not when the next heartbeats fail to come.
+      if (hold && this.canPing && Date.now() - this.lastRx > 5000) this.verify(3000);
       return;
     }
     // Terminal reports (mouse clicks, focus, device replies) describe a
@@ -1666,10 +1916,22 @@ function updateDivider() {
 function updateHash() {
   const names = panes.map((p) => p.session).filter(Boolean);
   history.replaceState(null, "", names.length ? `#${names.map(encodeURIComponent).join(",")}` : location.pathname);
+  try { localStorage.setItem("muxdeck-last", JSON.stringify(names)); } catch {}
+}
+
+// An installed app always starts on its bare start URL, also when the phone
+// had only thrown it out of memory: there the last sessions come back from
+// storage. A browser tab keeps its hash, and a new tab opens empty.
+function lastAttached() {
+  if (!TOUCH && !matchMedia("(display-mode: standalone)").matches) return [];
+  try { return JSON.parse(localStorage.getItem("muxdeck-last")).filter((n) => typeof n === "string"); } catch { return []; }
 }
 
 function attachFromHash() {
-  const names = location.hash.slice(1).split(",").filter(Boolean).map(decodeURIComponent);
+  let names = location.hash.slice(1).split(",").filter(Boolean).map(decodeURIComponent);
+  const from = names.length ? "hash" : "last";
+  if (!names.length) names = lastAttached();
+  wsdbg.log("boot", { from: names.length ? from : "none", ms: Math.round(performance.now()), sw: navigator.serviceWorker?.controller ? 1 : 0 });
   if (names[0]) panes[0].attach(names[0]);
   if (names[1] && matchMedia("(min-width: 700px)").matches) addPane().attach(names[1]);
 }
@@ -1869,9 +2131,11 @@ let sidebarPress = false, sidebarStale = false;
 
 async function refreshSessionsNow() {
   void loadServerSettingsOnce();
-  await fetchMachineName();
   let sessions;
   const askedAt = Date.now();
+  // Together: on a phone each of these in turn is a wait of its own.
+  const named = fetchMachineName();
+  const restore = api("/api/restore").then((r) => r.lost || [], () => []);
   try {
     sessions = await api("/api/sessions");
   } catch (err) {
@@ -1880,7 +2144,8 @@ async function refreshSessionsNow() {
   }
   lastSessions = sessions;
   if (!document.hidden) prunePermNotifications(sessions, askedAt);
-  try { lostSessions = (await api("/api/restore")).lost || []; } catch { lostSessions = []; }
+  lostSessions = await restore;
+  await named;
 
   // Remote lists ride the same refresh tick; a dead remote must not stall
   // or break the local render, so failures just flip its state to down.
@@ -2894,8 +3159,19 @@ async function enablePush() {
       await sub.unsubscribe();
       sub = null;
     }
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
-    await api("/api/push", { method: "POST", body: JSON.stringify(sub.toJSON()) });
+    const make = () => reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
+    const hand = () => api("/api/push", { method: "POST", body: JSON.stringify(sub.toJSON()) });
+    if (!sub) sub = await make();
+    try {
+      await hand();
+    } catch (err) {
+      if (err.status !== 410) throw err;
+      // The browser still has it, its push service does not.
+      wsdbg.log("push-renew");
+      await sub.unsubscribe();
+      sub = await make();
+      await hand();
+    }
     pushActive = true;
     return true;
   } catch (err) {
@@ -4335,6 +4611,7 @@ function renderExtraKeys() {
 // and then, so it stays folded away behind the pane's "keys" button.
 function syncKeysButtons(root = document) {
   if (!matchMedia("(pointer: coarse)").matches) return;
+  for (const b of root.querySelectorAll(".p-right")) b.hidden = false;
   for (const b of root.querySelectorAll(".p-keys")) {
     b.hidden = !prefs.keybar;
     b.classList.toggle("armed", !!prefs.keysOpen);
@@ -4389,12 +4666,51 @@ function initKeybar() {
 
 // --- boot ---
 
+// The page comes from the service worker's cache, so after an update of the
+// daemon the new one has to be loaded. It happens by itself on the return to
+// the app, when everything is drawn again anyway; before that a button
+// offers it. Terminals lose nothing by it, a half-filled dialog would.
+let updateReady = false;
+function loadUpdate(ask) {
+  const busy = panes.some((p) => p.view || p.pendingInput) || document.querySelector("dialog[open]") ||
+    ["#palette", "#launcher", "#settings", "#login"].some((q) => !$(q).hidden);
+  if (!ask && !busy) { wsdbg.log("reload"); location.reload(); return true; }
+  const b = $("#update-offer");
+  b.hidden = false;
+  b.onclick = () => location.reload();
+  return false;
+}
+
+let swReg = null, swCheckedAt = Date.now();
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("sw.js").catch(() => {});
+  // Without one this is the first visit: the page is as new as its worker.
+  let had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register("sw.js").then((r) => { swReg = r; }, () => {});
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!had) { had = true; return; }
+    updateReady = true;
+    if (!document.hidden) loadUpdate(true);
+  });
   navigator.serviceWorker.addEventListener("message", (e) => {
-    if (e.data?.type === "attach" && e.data.session) paneFor().attach(e.data.session);
+    if (e.data?.type === "attach" && e.data.session) {
+      // From a notification. A pane that shows this session already is
+      // being reconnected by the return to the app: leave it to that.
+      const p = panes.find((q) => q.session === e.data.session);
+      if (!p) paneFor().attach(e.data.session);
+      else { setFocus(p); if (!p.alive()) p.forceReconnect(); }
+    }
     if (e.data?.type === "refresh") refreshSessions();
   });
+}
+// An app that stays open for days never navigates, which is when browsers
+// look for a new worker.
+function checkForUpdate() {
+  if (!swReg || Date.now() - swCheckedAt < 10 * 60000) return;
+  swCheckedAt = Date.now();
+  setTimeout(() => {
+    swReg.update().catch(() => {});
+    if (pushActive) enablePush(); // renews one that was dropped meanwhile
+  }, 3000);
 }
 applySidebar();
 addPane();
@@ -4418,7 +4734,9 @@ document.addEventListener("visibilitychange", () => {
   // belong to the old network, whatever they report.
   const gone = netMoved ? Infinity : away;
   netMoved = false;
+  if (updateReady && loadUpdate(away <= 15000)) return;
   Pane.resumeAll(gone);
+  checkForUpdate();
   if (gone > 15000) changesAbort?.abort();
   if (refreshWhenVisible) { refreshWhenVisible = false; refreshSessions(); }
   for (const p of panes) { p.sendPresence(true); p.claim(); }
@@ -4444,11 +4762,18 @@ window.addEventListener("pageshow", (e) => {
 // stale watchdog takes over a minute to notice. Reconnect at once, with
 // fresh backoff; while hidden, leave it to the return to the page.
 let netType = navigator.connection?.type;
+let netTimer = 0;
 function networkMoved(why) {
   wsdbg.log("net-change", { why, type: navigator.connection?.type || "" });
   if (document.hidden) { netMoved = true; return; }
-  Pane.resumeAll(Infinity);
-  changesAbort?.abort();
+  // A waking phone reports several changes within milliseconds; each used to
+  // throw away the socket the one before had just started.
+  const at = Date.now();
+  clearTimeout(netTimer);
+  netTimer = setTimeout(() => {
+    Pane.resumeAll(Infinity, at);
+    changesAbort?.abort();
+  }, 200);
 }
 window.addEventListener("online", () => networkMoved("online"));
 window.addEventListener("offline", () => wsdbg.log("offline"));
@@ -4470,6 +4795,8 @@ setInterval(() => {
   for (const p of panes) {
     if (!p.session || !p.ws || !p.hbSeen) continue;
     const gap = Date.now() - p.lastRx;
+    // One missed beat is reason enough to ask a daemon that answers.
+    if (gap > 30000 && p.canPing && p.ws.readyState === WebSocket.OPEN) { p.verify(5000); continue; }
     if (gap < 65000) continue;
     wsdbg.log("stale", { s: p.session, gap, rs: p.ws.readyState });
     api("/api/sessions").then(
@@ -4483,7 +4810,10 @@ setInterval(() => {
     break; // one suspect per tick keeps the probe singular
   }
 }, 15000);
-refreshSessions().then(() => { if (!loginShown()) attachFromHash(); });
+// Once this script has run to its end, and without waiting for the session
+// list: a session that is gone says so by itself.
+queueMicrotask(attachFromHash);
+refreshSessions();
 setInterval(() => { if (!document.hidden) refreshSessions(); }, 10000);
 watchChanges();
 

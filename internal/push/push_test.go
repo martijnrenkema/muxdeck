@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -135,6 +136,19 @@ func TestKeyPersistsAndGoneSubscriptionIsDropped(t *testing.T) {
 	}
 	if m.Count() != 0 {
 		t.Fatal("410 subscription was kept")
+	}
+	// The browser hands out the same dead one on its next page load, also
+	// after a restart of the daemon.
+	again, _ = Open(path, "mailto:x@y")
+	dead := Subscription{Endpoint: srv.URL + "/p", P256dh: b64.EncodeToString(ua.PublicKey().Bytes()), Auth: b64.EncodeToString(make([]byte, 16))}
+	for _, x := range []*Manager{m, again} {
+		if err := x.Subscribe(dead); !errors.Is(err, ErrGone) || x.Count() != 0 {
+			t.Fatalf("dead endpoint: err=%v count=%d", err, x.Count())
+		}
+	}
+	dead.Endpoint = srv.URL + "/new"
+	if err := again.Subscribe(dead); err != nil {
+		t.Fatal(err)
 	}
 }
 

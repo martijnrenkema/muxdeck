@@ -62,6 +62,14 @@ coding agents in tmux and following them from a phone:
 - **Touch**: swipe scrolling while tmux mouse mode is on, a long-press view
   for selecting and copying text, file upload by drag, paste or key, a key bar
   that wraps and folds away
+- **Suggestions on touch**: when the agent (or fish/zsh) shows a grey
+  suggestion in its input, two buttons appear just above it: *accept* puts it
+  in the input, *send* sends it as well. The arrow in the pane's head is
+  always there
+- **Made for a phone that sleeps**: the app starts from its own cache and
+  brings the last session back, retries within a fraction of a second when the
+  network is not up yet, and asks an open-looking socket for a sign of life.
+  A new build is picked up on the next return to the app
 - **Settings panel** (gear in the sidebar): notifications, permission cards,
   new-session defaults, a project launcher, and an optional link to a
   dashboard of your own (the icon only shows when a URL is set)
@@ -228,6 +236,10 @@ full-screen terminal with the muxdeck icon. On touch devices a key bar
 (esc / tab / sticky-ctrl / arrows / common symbols) appears above the
 terminal to cover what software keyboards lack; hardware keyboards work
 as-is.
+
+The app's files come from the service worker's cache, checked against the
+daemon by a hash over all of them. `tests/mobile` plays a phone against a
+sandboxed daemon: background, dead sockets, a network that comes up late.
 
 Note: service workers (and therefore installation) require a secure context —
 HTTPS or localhost. Plain-HTTP deployments still work in a normal browser
