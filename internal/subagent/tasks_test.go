@@ -51,6 +51,32 @@ func TestTaskFold(t *testing.T) {
 	}
 }
 
+// A task ended with TaskStop gets no notification, only the call's result.
+func TestTaskStop(t *testing.T) {
+	const lines = `{"type":"assistant","timestamp":"2026-11-19T10:00:00Z","message":{"content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"make test","description":"Run the tests","run_in_background":true}},{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"make lint","description":"Run the linter","run_in_background":true}}]}}
+{"type":"user","timestamp":"2026-11-19T10:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"Command running in background with ID: btest1."}]},"toolUseResult":{"stdout":"","backgroundTaskId":"btest1"}}
+{"type":"user","timestamp":"2026-11-19T10:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu2","content":"Command running in background with ID: blint2."}]},"toolUseResult":{"stdout":"","backgroundTaskId":"blint2"}}
+{"type":"assistant","timestamp":"2026-11-19T10:00:20Z","message":{"content":[{"type":"tool_use","id":"tu3","name":"TaskStop","input":{"task_id":"btest1"}},{"type":"tool_use","id":"tu4","name":"TaskStop","input":{"task_id":"blint2"}}]}}
+{"type":"user","timestamp":"2026-11-19T10:00:21Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu3","content":"{\"message\":\"Successfully stopped task: btest1 (make test)\",\"task_id\":\"btest1\"}"}]},"toolUseResult":{"message":"Successfully stopped task: btest1 (make test)","task_id":"btest1","task_type":"local_bash","command":"make test"}}
+{"type":"user","timestamp":"2026-11-19T10:00:21Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu4","is_error":true,"content":"could not stop \"task_id\" blint2"}]},"toolUseResult":"Error: could not stop \"task_id\" blint2"}
+{"type":"user","timestamp":"2026-11-19T10:00:22Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu9","content":"x"}]},"toolUseResult":{"task_id":"blint2"}}`
+	tf := &taskFile{pending: map[string]pendingTask{}, tasks: map[string]*Task{}}
+	for _, l := range strings.Split(lines, "\n") {
+		tf.fold([]byte(l))
+	}
+	if len(tf.tasks) != 2 {
+		t.Fatalf("tasks = %v, want 2", tf.tasks)
+	}
+	stopped := tf.tasks["btest1"]
+	if want := time.Date(2026, 11, 19, 10, 0, 21, 0, time.UTC); stopped.State != StateStopped || !stopped.Ended.Equal(want) {
+		t.Errorf("stopped task = %+v", stopped)
+	}
+	// A failed stop, or another tool's result naming the task, leaves it running.
+	if l := tf.tasks["blint2"]; l.State != StateRunning {
+		t.Errorf("task whose stop failed = %+v", l)
+	}
+}
+
 func TestAdvanceTasksStartsNearEnd(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "x.jsonl")

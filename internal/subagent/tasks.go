@@ -18,8 +18,9 @@ import (
 // with run_in_background (a CI watch, a test suite, a build) and Monitor
 // watches. They live in the main transcript: the tool call says what it is,
 // its result carries the task id and output file, and a <task-notification>
-// line says how it ended. Nothing of that is a documented format, so
-// anything that does not parse is skipped.
+// line says how it ended. A task the agent ends itself with TaskStop gets no
+// notification: the result of that call is all there is. Nothing of that is
+// a documented format, so anything that does not parse is skipped.
 
 type Task struct {
 	ID      string    `json:"id"`
@@ -41,6 +42,9 @@ const (
 	maxTaskAge = 24 * time.Hour
 	maxTasks   = 6
 )
+
+// kindStop marks a pending TaskStop call; no listed task has this kind.
+const kindStop = "stop"
 
 type pendingTask struct {
 	kind, label string
@@ -74,17 +78,20 @@ func tag(s, name string) string {
 
 func (tf *taskFile) fold(line []byte) {
 	switch {
-	case bytes.Contains(line, []byte(`"run_in_background":true`)) || bytes.Contains(line, []byte(`"name":"Monitor"`)):
+	case bytes.Contains(line, []byte(`"run_in_background":true`)) || bytes.Contains(line, []byte(`"name":"Monitor"`)) ||
+		bytes.Contains(line, []byte(`"name":"TaskStop"`)):
 		tf.foldCall(line)
 	case bytes.Contains(line, []byte(`"backgroundTaskId"`)) || bytes.Contains(line, []byte(`"taskId"`)):
 		tf.foldStart(line)
+	case bytes.Contains(line, []byte(`"task_id"`)):
+		tf.foldStop(line)
 	}
 	if bytes.Contains(line, []byte("<task-notification>")) {
 		tf.foldEnd(line)
 	}
 }
 
-// foldCall notes a tool call that starts background work.
+// foldCall notes a tool call that starts or stops background work.
 func (tf *taskFile) foldCall(line []byte) {
 	var e claudeEntry
 	if json.Unmarshal(line, &e) != nil || e.Type != "assistant" {
@@ -114,6 +121,8 @@ func (tf *taskFile) foldCall(line []byte) {
 			tf.pending[b.ID] = pendingTask{"shell", clip(label, 100), e.Timestamp}
 		case b.Name == "Monitor":
 			tf.pending[b.ID] = pendingTask{"monitor", clip(label, 100), e.Timestamp}
+		case b.Name == "TaskStop":
+			tf.pending[b.ID] = pendingTask{kindStop, "", e.Timestamp}
 		}
 	}
 }
@@ -148,7 +157,7 @@ func (tf *taskFile) foldStart(line []byte) {
 	_, blocks := contentOf(m.Content)
 	for _, b := range blocks {
 		p, ok := tf.pending[b.ToolUseID]
-		if b.Type != "tool_result" || !ok {
+		if b.Type != "tool_result" || !ok || p.kind == kindStop {
 			continue
 		}
 		delete(tf.pending, b.ToolUseID)
@@ -162,6 +171,43 @@ func (tf *taskFile) foldStart(line []byte) {
 			t.output = mm[1]
 		}
 		tf.tasks[id] = t
+	}
+}
+
+// foldStop settles the task a TaskStop call ended. A call that failed has
+// no task id in its result and changes nothing.
+func (tf *taskFile) foldStop(line []byte) {
+	var e struct {
+		Type          string          `json:"type"`
+		Timestamp     time.Time       `json:"timestamp"`
+		Message       json.RawMessage `json:"message"`
+		ToolUseResult json.RawMessage `json:"toolUseResult"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type != "user" {
+		return
+	}
+	var r struct {
+		TaskID string `json:"task_id"`
+	}
+	_ = json.Unmarshal(e.ToolUseResult, &r)
+	var m claudeMessage
+	if r.TaskID == "" || json.Unmarshal(e.Message, &m) != nil {
+		return
+	}
+	_, blocks := contentOf(m.Content)
+	for _, b := range blocks {
+		if b.Type != "tool_result" || tf.pending[b.ToolUseID].kind != kindStop {
+			continue
+		}
+		delete(tf.pending, b.ToolUseID)
+		t := tf.tasks[r.TaskID]
+		if t == nil || t.State != StateRunning {
+			continue
+		}
+		t.State, t.Ended = StateStopped, e.Timestamp
+		if t.Ended.IsZero() {
+			t.Ended = time.Now()
+		}
 	}
 }
 
