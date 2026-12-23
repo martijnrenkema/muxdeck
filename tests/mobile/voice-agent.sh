@@ -5,10 +5,11 @@
 # Usage: voice-agent.sh claude|codex <directory for the recording> <file to play>
 #
 # Both: an input between two rules, in which text stays until Enter.
-# claude: a held space bar dictates for as long as it is held, "d" until the
-#   next key, "c" is a call (microphone and speaker), "x" records from a
-#   program that is not Claude, "?" asks a question that Enter answers, ctrl+s
-#   puts the input aside, "/voice call" calls and ctrl+x h hangs up.
+# claude: a held space bar dictates for as long as it is held, or from one
+#   press to the next when the settings say "tap", "d" until the next key, "c"
+#   is a call (microphone and speaker), "x" records from a program that is not
+#   Claude, "?" asks a question that Enter answers, ctrl+s puts the input
+#   aside, "/voice call" calls and ctrl+x h hangs up.
 # codex: F8 starts a call and ends it, unless there is a file "locked".
 kind=$1 out=$2 tone=$3 reg=$HOME/.claude/sessions
 stty -ixon
@@ -42,6 +43,7 @@ play() {
   else aplay -q -D default "$tone" & fi
   pids+=($!)
 }
+tapped() { grep -q '"mode":"tap"' "$HOME/.claude/settings.json" 2>/dev/null; }
 call() { record; register $!; play; register $!; }
 # The agent itself, so that the session is Claude's before it records.
 [[ $kind == claude ]] && mkdir -p "$reg"
@@ -51,7 +53,7 @@ while true; do
   IFS= read -rsn1 -t 0.3 key
   code=$?
   if ((code > 128)); then # nothing typed: a held space bar was let go
-    [[ $last == " " ]] && { stop; last=; }
+    [[ $last == " " ]] && ! tapped && { stop; last=; }
     continue
   fi
   ((code == 0)) || break
@@ -81,7 +83,10 @@ while true; do
   esac
   if [[ $kind == codex || $input || $key == [/h] ]]; then input+=$key; draw; continue; fi
   # A held key repeats: more of the same is not a new command.
-  [[ $key == "$last" ]] && continue
+  if [[ $key == "$last" ]]; then
+    [[ $key == " " ]] && tapped && { stop; last=; }
+    continue
+  fi
   stop
   last=$key
   case $key in

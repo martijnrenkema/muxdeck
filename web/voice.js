@@ -9,6 +9,11 @@ window.voice = (() => {
   const can = !!(window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.AudioWorkletNode);
   const on = () => can && prefs.voice;
   const pill = $("#voice-pill");
+  // Chrome on Android settles what a sound is when it starts: part of a call
+  // while a microphone is open, media without one. A car or a headset that
+  // goes over to the call does not play the media any more. So the microphone
+  // comes first there, and the sound starts anew once it is open.
+  const android = /Android/i.test(navigator.userAgent);
 
   let want = null; // what an agent has open here: { key, agent, mic, speaker }
   let offer = null; // the same, but not on this device
@@ -16,9 +21,9 @@ window.voice = (() => {
 
   // --- the audio graph, made on first use
 
-  let graph = null, building = null;
+  let graph = null, building = null, hint = "interactive";
   async function build(options) {
-    const ctx = new AudioContext({ latencyHint: "interactive", ...options });
+    const ctx = new AudioContext({ latencyHint: hint, ...options });
     await ctx.audioWorklet.addModule("voice-worklet.js");
     const node = new AudioWorkletNode(ctx, "muxdeck-voice", { outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit" });
     node.port.onmessage = (e) => heard(e.data);
@@ -28,10 +33,20 @@ window.voice = (() => {
   }
   // The daemon speaks 24 kHz, and a context at that rate leaves converting to
   // the browser. Without one the worklet converts.
-  function audio() {
-    building ||= build({ sampleRate: 24000 }).catch(() => build({}))
+  function audio(options) {
+    building ||= (options ? build(options) : build({ sampleRate: 24000 }).catch(() => build({})))
       .then((g) => (graph = g), (err) => { building = null; throw err; });
     return building.then((g) => { if (busy()) g.ctx.resume().catch(() => {}); return g; });
+  }
+  // A new graph in place of the one there is. Chrome keeps the output of the
+  // last one for some seconds and hands it to the next that asks for the same,
+  // so this one asks for something else.
+  function renew(options) {
+    const old = building;
+    building = null;
+    hint = hint === "interactive" ? "balanced" : "interactive";
+    old?.then((g) => g.ctx.close()).catch(() => {});
+    return audio(options);
   }
 
   // --- the microphone
@@ -49,18 +64,19 @@ window.voice = (() => {
         // A call plays through the same device's speaker.
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
-      let g = await audio();
-      if (!needMic()) { for (const tr of stream.getTracks()) tr.stop(); return; }
+      let g = await (android ? renew() : audio());
+      if (!needMic()) {
+        for (const tr of stream.getTracks()) tr.stop();
+        if (!busy()) g.ctx.suspend().catch(() => {});
+        return;
+      }
       let src;
       try {
         src = g.ctx.createMediaStreamSource(stream);
         src.connect(g.node);
       } catch {
         // Firefox: a microphone only connects to a context at its own rate.
-        g.ctx.close().catch(() => {});
-        building = build({}).then((n) => (graph = n));
-        g = await building;
-        g.ctx.resume().catch(() => {});
+        g = await renew({});
         src = g.ctx.createMediaStreamSource(stream);
         src.connect(g.node);
       }
@@ -70,14 +86,27 @@ window.voice = (() => {
         // Unplugged, or taken away by the system.
         tr.onended = () => { closeMic(); if (want?.mic) openMic(); };
       }
-      wsdbg.log("voice-mic", { ms: Date.now() - t });
+      logDevices("voice-mic", { ms: Date.now() - t });
     })().catch((err) => {
       problem = err.name === "NotAllowedError" ? "microphone blocked: allow it for this site in the browser"
         : err.name === "NotFoundError" ? "no microphone on this device" : `microphone: ${err.message}`;
       wsdbg.log("voice-mic-failed", { err: `${err.name} ${err.message}`.slice(0, 160) });
+      if (android && want) audio().catch(() => {}); // it waited for the microphone
     }).finally(() => { opening = null; paint(); });
     return opening;
   }
+
+  // A phone in a car: whether the browser saw the car is what one wants to
+  // know afterwards.
+  async function logDevices(ev, detail = {}) {
+    if (android) {
+      const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      detail.in = all.filter((d) => d.kind === "audioinput").map((d) => d.label).join(", ").slice(0, 160);
+      detail.sound = graph?.ctx.state;
+    }
+    wsdbg.log(ev, detail);
+  }
+  if (can && android) navigator.mediaDevices.addEventListener("devicechange", () => { if (mic) logDevices("voice-devices"); });
 
   function closeMic() {
     if (!mic) return;
@@ -93,7 +122,7 @@ window.voice = (() => {
     warmUntil = Date.now() + ms;
     clearTimeout(warmTimer);
     warmTimer = setTimeout(settle, ms + 20);
-    audio().catch(() => {});
+    if (!android) audio().catch(() => {});
     openMic();
   }
 
@@ -184,7 +213,8 @@ window.voice = (() => {
   function settle() {
     if (want) {
       openSocket();
-      audio().catch((err) => { problem = `audio: ${err.message}`; paint(); });
+      // On Android openMic does it, unless there is no microphone to wait for.
+      if (!android || mic || problem || !needMic()) audio().catch((err) => { problem = `audio: ${err.message}`; paint(); });
     } else closeSocket();
     if (needMic()) openMic();
     else { closeMic(); held = []; }

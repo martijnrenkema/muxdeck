@@ -96,7 +96,10 @@ await chmod(join(home, "bin", "codex"), 0o755);
 
 const env = { ...process.env, PATH: `${join(home, "bin")}:${process.env.PATH}`, DISPLAY: ":77", WAYLAND_DISPLAY: "wayland-77", HOME: home, TMUX_TMPDIR: home, XDG_CONFIG_HOME: join(home, ".config"), MUXDECK_VOICE: device, ALSA_CONFIG_PATH: alsa };
 for (const k of Object.keys(env)) if (/^(TMUX|TMUX_PANE|MUXDECK_(?!VOICE).*)$/.test(k)) delete env[k];
-const tmux = (...a) => execFileSync("tmux", ["-f", "/dev/null", ...a], { env });
+// The socket by its path: never the tmux server this test is started from.
+const sockets = join(home, `tmux-${process.getuid()}`);
+await mkdir(sockets, { mode: 0o700 });
+const tmux = (...a) => execFileSync("tmux", ["-S", join(sockets, "default"), "-f", "/dev/null", ...a], { env });
 
 const daemonPort = await new Promise((r) => {
   const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); });
@@ -127,10 +130,21 @@ async function cleanup() {
 }
 for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => cleanup().finally(() => process.exit(1)));
 
-async function open(session = "work") {
+const ANDROID = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
+async function open(session = "work", agent = "") {
   const page = await (await browser.createBrowserContext()).newPage();
+  if (agent) await page.setUserAgent(agent);
   page.on("pageerror", (e) => assert("no script errors", false, e.message));
   await page.evaluateOnNewDocument(() => {
+    // What was opened, in order.
+    const opened = (window.__opened = []), contexts = [];
+    const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (c) => { const s = await ask(c); opened.push("mic"); return s; };
+    window.AudioContext = class extends AudioContext {
+      constructor(o) { super(o); contexts.push(this); opened.push(`sound ${o.latencyHint}`); }
+      resume() { if (this.state === "suspended") opened.push("resumed"); return super.resume(); }
+    };
+    window.__open = () => contexts.filter((c) => c.state !== "closed").length;
     // Hears what goes to the speaker.
     const connect = AudioNode.prototype.connect;
     window.__peak = () => {
@@ -174,9 +188,21 @@ async function hears(file = "mic.raw", rate = 16000, hz = 700) {
   return all < 0.1 ? 0 : tone / all;
 }
 const screen = (session) => tmux("capture-pane", "-p", "-t", `=${session}:`).toString();
+// Where the button is, once the head around it has settled.
+async function button(page) {
+  await page.bringToFront();
+  for (let was = "", i = 0; ; i++) {
+    const spot = await page.evaluate(() => {
+      const b = document.querySelector(".p-mic"), r = b.getBoundingClientRect(), at = [r.x + r.width / 2, r.y + r.height / 2];
+      return b.contains(document.elementFromPoint(...at)) ? at : null;
+    });
+    if ((spot && `${spot}` === was) || i > 40) return spot || [0, 0];
+    was = `${spot}`;
+    await sleep(100);
+  }
+}
 async function press(page, ms) {
-  const spot = await page.evaluate(() => { const r = document.querySelector(".p-mic").getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; });
-  await page.mouse.move(...spot);
+  await page.mouse.move(...(await button(page)));
   await page.mouse.down();
   await sleep(ms);
   await page.mouse.up();
@@ -205,8 +231,7 @@ try {
   await until(mac, () => !voice.debug().mic && !voice.debug().want && document.querySelector("#voice-pill").hidden, "it closes when Claude is done");
 
   console.log("the button, held");
-  const spot = await mac.evaluate(() => { const r = document.querySelector(".p-mic").getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; });
-  await mac.mouse.move(...spot);
+  await mac.mouse.move(...(await button(mac)));
   await mac.mouse.down();
   await until(mac, () => voice.debug().want?.mic && voice.debug().ws === 1, "holding it dictates");
   await sleep(1300);
@@ -273,7 +298,7 @@ try {
   console.log("a dictation key that is tapped");
   await settings({ enabled: true, mode: "tap" });
   await until(mac, () => panes[0].voiceKey === "tap", "the page hears of it");
-  await mac.mouse.move(...spot);
+  await mac.mouse.move(...(await button(mac)));
   await mac.mouse.down();
   await until(mac, () => voice.debug().want?.mic, "holding the button presses it once");
   await sleep(200);
@@ -289,8 +314,38 @@ try {
   assert("and that records silence", (await hears()) === 0);
   await type(mac, "q");
 
+  console.log("a phone with Android");
+  // Its sound belongs to the call, and so goes to a car, only when it starts
+  // after the microphone.
+  const phone = await open("work", ANDROID);
+  const opened = () => phone.evaluate(() => window.__opened.splice(0).filter((x) => x !== "resumed"));
+  await tap(phone);
+  await until(phone, calls, "a tap calls Claude");
+  await until(phone, () => window.__peak() > 0.1, "Claude is heard");
+  const first = await opened();
+  assert("the microphone comes before the sound", first.length === 2 && first[0] === "mic", first.join(", "));
+  await tap(phone);
+  await until(phone, quiet, "the next tap hangs up", 5000);
+  await tap(phone);
+  await until(phone, calls, "and the next calls again");
+  const second = await opened();
+  assert("with a sound of its own", second.length === 2 && second[0] === "mic" && second[1] !== first[1], second.join(", "));
+  await sleep(1300);
+  assert("Claude hears the phone", (await hears()) > 0.8, (await hears()).toFixed(2));
+  await tap(phone);
+  await until(phone, quiet, "it hangs up", 5000);
+  await type(phone, "c");
+  await until(phone, calls, "a call that Claude starts");
+  await until(phone, () => window.__peak() > 0.1, "is heard");
+  const third = await opened();
+  assert("also after the microphone", third.at(-1)?.startsWith("sound") && third.at(-2) === "mic", third.join(", "));
+  assert("nothing is left open", (await phone.evaluate(() => window.__open())) === 1);
+  await type(phone, "q");
+  await until(phone, quiet, "and ends", 5000);
+  await sleep(300);
+  assert("the log says which devices there were", /"ev":"voice-mic","in":"[^"]+"/.test(log), log.match(/.*"voice-mic".*/g)?.at(-1));
+
   console.log("call");
-  const phone = await open();
   await type(mac, "c");
   await until(mac, () => voice.debug().mic && voice.debug().want?.speaker && voice.debug().ws === 1, "a call opens microphone and speaker");
   await until(mac, () => window.__peak() > 0.1, "Claude is heard in the browser");

@@ -276,6 +276,9 @@ agent is done. A red marker shows whenever the microphone is on.
   opens it for the agent itself, not for a command it runs, and only when you
   typed in that session or tapped the button on that device in the last 15
   seconds. Otherwise it shows a button. Settings has a switch per device.
+- **In a car**, or with a Bluetooth headset: on Android the call goes to the
+  one that is connected, microphone and speaker both. Chrome only sees it with
+  Android's *Nearby devices* permission.
 - A locked desktop: Claude has *Voice requests while locked* in `/config`.
   Codex ends its calls when the desktop it belongs to is locked, and takes any
   terminal with a display for part of it. So with voice on, a Codex started
