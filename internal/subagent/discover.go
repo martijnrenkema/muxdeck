@@ -169,26 +169,54 @@ func (t *Tracker) claudeTranscript(id string) string {
 	return m[0]
 }
 
+// IsClaude reports whether pid is a running Claude Code or a helper process
+// of it: the same program as an ancestor (or itself) that Claude's registry
+// of sessions lists.
+func (t *Tracker) IsClaude(pid int) bool {
+	exe := func(pid int) string {
+		p, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+		// An update can remove the version that is running.
+		return strings.TrimSuffix(p, " (deleted)")
+	}
+	mine := exe(pid)
+	if mine == "" {
+		return false
+	}
+	regDir := filepath.Join(filepath.Dir(t.claudeRoot), "sessions")
+	for i := 0; i < 32 && pid > 1; i++ {
+		var live claudeLive
+		b, err := os.ReadFile(filepath.Join(regDir, strconv.Itoa(pid)+".json"))
+		if err == nil && json.Unmarshal(b, &live) == nil && live.PID == pid &&
+			(live.ProcStart == "" || live.ProcStart == procStart(pid)) {
+			return exe(pid) == mine
+		}
+		pid = parentPID(pid)
+	}
+	return false
+}
+
+// parentPID is 0 when pid is gone.
+func parentPID(pid int) int {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0
+	}
+	s := string(b)
+	f := strings.Fields(s[strings.LastIndexByte(s, ')')+1:])
+	if len(f) < 2 {
+		return 0
+	}
+	ppid, _ := strconv.Atoi(f[1])
+	return ppid
+}
+
 // AncestorPane walks up from pid until it meets a pane's shell.
 func AncestorPane(pid int, paneOf map[int]string) string {
 	for i := 0; i < 32 && pid > 1; i++ {
 		if name, ok := paneOf[pid]; ok {
 			return name
 		}
-		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-		if err != nil {
-			return ""
-		}
-		s := string(b)
-		j := strings.LastIndexByte(s, ')')
-		if j < 0 {
-			return ""
-		}
-		f := strings.Fields(s[j+1:])
-		if len(f) < 2 {
-			return ""
-		}
-		pid, _ = strconv.Atoi(f[1])
+		pid = parentPID(pid)
 	}
 	return ""
 }

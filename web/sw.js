@@ -12,6 +12,8 @@ const ASSETS = [
   "/style.css",
   "/app.js",
   "/teams.js",
+  "/voice.js",
+  "/voice-worklet.js",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/apple-touch-icon.png",

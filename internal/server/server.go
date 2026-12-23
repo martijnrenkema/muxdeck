@@ -80,6 +80,7 @@ type Server struct {
 	settings settingsStore
 	version  string
 	release  releaseCheck
+	voice    voiceHub
 }
 
 // SetPush enables Web Push; without it alerts only reach open clients.
@@ -96,6 +97,7 @@ func New(static fs.FS, token string, foldCase bool, remotes *remote.Manager, mus
 	s.mux.HandleFunc("GET /api/sessions/{name}/mouse", s.auth(s.handleMouseGet))
 	s.mux.HandleFunc("POST /api/sessions/{name}/mouse", s.auth(s.handleMouseSet))
 	s.mux.HandleFunc("GET /api/sessions/{name}/attach", s.auth(s.handleAttach))
+	s.mux.HandleFunc("GET /api/sessions/{name}/voice", s.auth(s.handleVoice))
 	s.mux.HandleFunc("POST /api/sessions/{name}/send", s.auth(s.handleSend))
 	s.mux.HandleFunc("POST /api/sessions/{name}/upload", s.auth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/sessions/{name}/diff", s.auth(s.handleDiff))
@@ -920,6 +922,9 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	viewer := fmt.Sprintf("attach:%s:%p", name, conn)
 	defer s.powerm.Release(viewer)
 	defer s.watch.set(name, viewer, false)
+	talker := &voiceViewer{session: name}
+	s.voice.arrive(talker)
+	defer s.voice.leave(talker)
 
 	// pty -> ws. Closing conn on exit unblocks the read loop below when the
 	// tmux client ends (session killed, server exit).
@@ -954,6 +959,7 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		}
 		switch msg.Type {
 		case "input":
+			s.voice.typed(talker)
 			io.WriteString(ptmx, msg.Data)
 		case "resize":
 			if msg.Cols > 0 && msg.Rows > 0 {
@@ -974,6 +980,11 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 				s.powerm.Release(viewer)
 			}
 			s.watch.set(name, viewer, msg.Data == "active")
+		case "voice":
+			// This page can lend its microphone and speaker to Claude.
+			s.voice.join(talker, msg.Data, send, stopPing)
+		case "voice-take":
+			s.voice.take(talker)
 		case "ping":
 			// The page asks whether this socket still carries anything: a
 			// phone that slept or changed networks keeps showing a dead one

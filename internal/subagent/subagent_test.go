@@ -2,7 +2,9 @@ package subagent
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -240,5 +242,40 @@ func TestRegistryPane(t *testing.T) {
 		if got := registryPane(in); got != want {
 			t.Errorf("registryPane(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// What a Claude runs is not Claude: only the program itself may count, or a
+// helper process of the same program.
+func TestIsClaude(t *testing.T) {
+	if _, err := os.Stat("/proc/self/exe"); err != nil {
+		t.Skip("needs /proc")
+	}
+	home := t.TempDir()
+	tr := New(home)
+	pid := os.Getpid()
+	if tr.IsClaude(pid) {
+		t.Fatal("not in the registry, still Claude")
+	}
+	dir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg := filepath.Join(dir, strconv.Itoa(pid)+".json")
+	os.WriteFile(reg, []byte(fmt.Sprintf(`{"pid":%d,"procStart":%q}`, pid, procStart(pid))), 0o644)
+	if !tr.IsClaude(pid) {
+		t.Fatal("the registered process is not recognised")
+	}
+	cmd := exec.Command("sleep", "5")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	if tr.IsClaude(cmd.Process.Pid) {
+		t.Fatal("a command it runs counts as Claude")
+	}
+	os.WriteFile(reg, []byte(fmt.Sprintf(`{"pid":%d,"procStart":"1"}`, pid)), 0o644)
+	if tr.IsClaude(pid) {
+		t.Fatal("a stale registry file counts")
 	}
 }

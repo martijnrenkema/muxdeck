@@ -31,6 +31,7 @@ const ICONS = {
   flask: '<path d="M9 2h6"/><path d="M10 2v6.6L4.6 18A2 2 0 0 0 6.3 21h11.4a2 2 0 0 0 1.7-3L14 8.6V2"/><path d="M7 15h10"/>',
   coins: '<circle cx="9" cy="9" r="6"/><path d="M18.1 11.4A6 6 0 1 1 11.4 18.1"/>',
   file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',
+  mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>',
   gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
   gear: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
 };
@@ -55,7 +56,7 @@ let order = [];
 try { order = JSON.parse(localStorage.getItem("muxdeck-order")) || []; } catch {}
 
 // Per-device display preferences; daemon-wide settings live in /api/settings.
-const PREF_DEFAULTS = { keybar: true, keys: "", limits: true, chips: true, imefix: true, keysOpen: false };
+const PREF_DEFAULTS = { keybar: true, keys: "", limits: true, chips: true, imefix: true, keysOpen: false, voice: true };
 let prefs = { ...PREF_DEFAULTS };
 try { prefs = { ...PREF_DEFAULTS, ...JSON.parse(localStorage.getItem("muxdeck-prefs")) }; } catch {}
 function savePrefs() { try { localStorage.setItem("muxdeck-prefs", JSON.stringify(prefs)); } catch {} }
@@ -390,6 +391,7 @@ class Pane {
           <button class="p-font" data-d="-1" title="smaller text">A&minus;</button>
           <button class="p-font" data-d="1" title="larger text">A+</button>
           <button class="p-find" title="find in scrollback">find</button>
+          <button class="p-mic" hidden title="talk to Claude: hold while you speak, or tap to start and tap to stop" aria-label="talk to Claude">${icon("mic")}</button>
           <button class="p-quiet" hidden title="notify me when this session stops printing (a build, a deploy, a job over SSH)">${icon("bell")}</button>
           <button class="p-mouse" hidden title="tmux mouse mode: wheel/touch scrolls the session instead of the page">mouse</button>
           <button class="p-right" hidden title="right arrow: takes the suggestion in the input" aria-label="right arrow">&rarr;</button>
@@ -466,6 +468,7 @@ class Pane {
       });
     }
     this.el.querySelector(".p-refresh").addEventListener("click", () => this.refreshView());
+    window.voice?.bind(this);
     this.view = null;
     this.viewTimer = null;
     for (const b of this.el.querySelectorAll(".p-font")) {
@@ -1377,6 +1380,7 @@ class Pane {
           const m = JSON.parse(e.data);
           if (m.type === "hb") { this.hbSeen = true; return; }
           if (m.type === "pong") { this.canPing = true; this.pongAt = Date.now(); return; }
+          if (m.type === "voice") { window.voice?.message(this, m); return; }
           if (m.type === "error") this.term.write(`\r\n[muxdeck] ${m.data}\r\n`);
         } catch {}
       };
@@ -1384,6 +1388,7 @@ class Pane {
       this.canPing = false;
       this.pongAt = 0;
       ws.send('{"type":"ping"}');
+      window.voice?.hello(this);
       this.sendResize(true);
       this.flushPendingInput();
       this.startPresence();
@@ -1636,6 +1641,7 @@ class Pane {
       this.search = null;
     }
     this.session = null;
+    this.voiceKey = "";
     this.retries = 0;
     this.deliberate = false;
     this.setOffline(false);
@@ -2195,6 +2201,7 @@ async function refreshSessionsNow() {
     p.showTile(p.view ? null : allSessions().find((x) => x.key === p.session));
     p.showQuiet(lastSessions.find((x) => x.name === p.session));
   }
+  window.voice?.refresh();
 
   // mush runs ride the same tick: the local ledger plus each live remote's.
   // A daemon without mush answers available:false and an empty list.
@@ -3369,6 +3376,7 @@ async function renderSettings(body, pushInfo, ver) {
     touch && setRow("Key bar", setToggle(prefs.keybar, (v) => { prefs.keybar = v; savePrefs(); applyKeybarPref(); })),
     touch && setRow("Keyboard corrections", setToggle(prefs.imefix, (v) => { prefs.imefix = v; savePrefs(); }), "Suggestions and autocorrect replace text instead of repeating it. Reload to apply"),
     touch && setRow("Extra keys", keys, "One per line: label=keys. ^C is ctrl-C, \\n is enter, \\e is escape"),
+    window.voice?.can && setRow("Voice", setToggle(prefs.voice, (v) => { prefs.voice = v; savePrefs(); window.voice.apply(); }), "Claude's /voice uses this device's microphone and speaker, only while it is listening"),
     setRow("Limits row in sidebar", setToggle(prefs.limits, (v) => { prefs.limits = v; savePrefs(); refreshSessions(); })),
     setRow("Agent chips in sidebar", setToggle(prefs.chips, (v) => { prefs.chips = v; savePrefs(); refreshSessions(); })),
   ));

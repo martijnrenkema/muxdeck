@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node mobile.test.mjs"
+    "test": "node mobile.test.mjs && node voice.test.mjs"
   },
   "devDependencies": {
     "puppeteer": "^24.0.0"

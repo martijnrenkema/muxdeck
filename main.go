@@ -167,6 +167,10 @@ func serve() {
 	srv.StartTeams(filepath.Dir(defaultPushPath()))
 	srv.SetRestorePath(filepath.Join(filepath.Dir(defaultPushPath()), "restore.json"))
 	srv.StartQuietWatch()
+	// The name of the virtual microphone and speaker; "off" for none.
+	if name := envOr("MUXDECK_VOICE", "muxdeck"); name != "off" {
+		srv.StartVoice(name)
+	}
 	srv.SetVersion(version)
 	powerm.Start(nil)
 	server.StartUploadSweeper()

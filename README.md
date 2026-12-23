@@ -66,6 +66,9 @@ coding agents in tmux and following them from a phone:
   suggestion in its input, two buttons appear just above it: *accept* puts it
   in the input, *send* sends it as well. The arrow in the pane's head is
   always there
+- **Claude's /voice on every device**: dictation and voice calls use the
+  microphone and speaker of the browser you are in, also when the daemon's
+  machine has neither (see [Voice](#voice))
 - **Made for a phone that sleeps**: the app starts from its own cache and
   brings the last session back, retries within a fraction of a second when the
   network is not up yet, and asks an open-looking socket for a sign of life.
@@ -251,6 +254,32 @@ Note: service workers (and therefore installation) require a secure context —
 HTTPS or localhost. Plain-HTTP deployments still work in a normal browser
 tab, including the key bar.
 
+## Voice
+
+Claude Code's `/voice` records from the machine it runs on, and a voice call
+talks through that machine's speaker. On Linux with PipeWire the daemon gives
+the machine a virtual pair. When a Claude opens them, the page you are typing
+in opens its own microphone, and the sound travels between the two until
+Claude is done. A red marker shows whenever the microphone is on.
+
+- On a keyboard, hold the space bar as usual. The microphone button in a
+  pane's head does the same for touch: hold it while speaking, or tap it to
+  start and tap it again to stop. It shows once dictation is on in Claude
+  (`/voice`).
+- `/voice call` works as it is. During a call the marker has *mute* and *hang
+  up*, and other devices showing the session can take the call over.
+- Dictation follows Claude's own `language` setting, English without one.
+- The browser asks for the microphone once per device. After that a page only
+  opens it for Claude Code itself, not for a command it runs, and only when
+  you typed in that session on that device in the last 15 seconds. Otherwise
+  it shows a button. Settings has a switch per device.
+
+It needs `pw-cat` and `pw-dump` (`pipewire-bin`) and the ALSA plugin
+(`pipewire-alsa`), and HTTPS or localhost in the browser. A real microphone or
+speaker on the machine stays the default. `MUXDECK_VOICE=off` turns it off;
+any other value names the devices (default `muxdeck`). `node
+tests/mobile/voice.test.mjs` tests it end to end.
+
 ## iPad app (native, sideloaded)
 
 `desktop/` also builds a native iPad client: a Tauri shell with a server
@@ -307,6 +336,7 @@ token.
 | GET    | `/api/sessions/{name}/mouse`  | `{"enabled"}` — tmux mouse mode |
 | POST   | `/api/sessions/{name}/mouse`  | `{"enabled"}` → set mouse mode  |
 | GET    | `/api/sessions/{name}/attach` | WebSocket terminal bridge       |
+| GET    | `/api/sessions/{name}/voice`  | WebSocket for the audio while Claude listens (24 kHz s16 mono) |
 | POST   | `/api/sessions/{name}/send`   | `{"text","enter"}` → type into it |
 | GET    | `/api/sessions/{name}/diff`   | git diff (worktree vs HEAD)     |
 | GET    | `/api/sessions/{name}/files`  | markdown files under cwd        |
