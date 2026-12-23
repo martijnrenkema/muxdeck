@@ -17,17 +17,18 @@ import (
 	"github.com/josecarlosrivas/muxdeck/internal/voice"
 )
 
-// Claude Code's /voice listens to the microphone of the machine it runs on,
-// and its calls talk through that machine's speaker. Here both are virtual
-// (internal/voice), and the page the user is typing in stands in for them:
-// when the Claude of a session starts to record, that page is told over its
-// attach socket, opens the device's microphone and brings the audio over a
-// socket of its own, for as long as Claude listens.
+// Claude Code's and Codex's /voice listen to the microphone of the machine
+// they run on, and their calls talk through that machine's speaker. Here both
+// are virtual (internal/voice), and the page the user is typing in stands in
+// for them: when the agent of a session starts to record, that page is told
+// over its attach socket, opens the device's microphone and brings the audio
+// over a socket of its own, for as long as the agent listens. voice_call.go
+// starts a call.
 //
 // What a page may be asked is narrow on purpose, since the browser remembers
-// its permission: only for Claude Code itself, not for a command it runs,
-// and only on the page that typed in that session a moment ago. Otherwise
-// the page shows a button.
+// its permission: only for the agent itself, not for a command it runs, and
+// only on the page that typed in that session a moment ago. Otherwise the
+// page shows a button.
 
 // Starting to record follows a key press; a page that typed longer ago than
 // this did not ask for it.
@@ -42,13 +43,26 @@ type voiceViewer struct {
 	wake    chan struct{}
 }
 
+// voiceUse is what a session's agent has open.
+type voiceUse struct {
+	voice.Use
+	Agent string // as in agent.Status: claude-code or codex
+}
+
+func (u voiceUse) on() bool { return u.Mic || u.Speaker }
+
+// call tells a conversation from dictation, which only listens.
+func (u voiceUse) call() bool { return u.Mic && u.Speaker }
+
 type voiceHub struct {
-	mu      sync.Mutex
-	dev     *voice.Devices // nil: no voice on this machine
-	uses    map[string]voice.Use
-	viewers map[*voiceViewer]bool
-	owner   string // the page whose microphone and speaker are used
-	sink    *voiceSink
+	mu       sync.Mutex
+	dev      *voice.Devices // nil: no voice on this machine
+	uses     map[string]voiceUse
+	viewers  map[*voiceViewer]bool
+	owner    string // the page whose microphone and speaker are used
+	sink     *voiceSink
+	starting map[string]bool // sessions where a tap is starting a call
+	hungUp   map[string]time.Time
 }
 
 // voiceSink is the owner's audio socket.
@@ -72,7 +86,8 @@ func nudge(c chan struct{}) {
 
 // voiceState is what a page hears about a session.
 type voiceState struct {
-	Type string `json:"type"` // "voice"
+	Type  string `json:"type"` // "voice"
+	Agent string `json:"agent,omitempty"`
 	// Key is how Claude's dictation key works: "hold", "tap" or "" for off.
 	Key     string `json:"key"`
 	Mic     bool   `json:"mic"`
@@ -90,11 +105,11 @@ func (s *Server) StartVoice(name string) {
 	}
 	h := &s.voice
 	dev.OnChange = func(pids map[int]voice.Use) {
-		uses := map[string]voice.Use{}
+		uses := map[string]voiceUse{}
 		for pid, u := range pids {
-			if name := s.claudeSession(pid); name != "" {
+			if name, agent := s.voiceAgent(pid); name != "" {
 				was := uses[name]
-				uses[name] = voice.Use{Mic: was.Mic || u.Mic, Speaker: was.Speaker || u.Speaker}
+				uses[name] = voiceUse{voice.Use{Mic: was.Mic || u.Mic, Speaker: was.Speaker || u.Speaker}, agent}
 			}
 		}
 		h.update(uses, time.Now())
@@ -104,12 +119,25 @@ func (s *Server) StartVoice(name string) {
 	h.dev = dev
 	h.mu.Unlock()
 	dev.Start()
+	go h.watchKey()
 }
 
-// claudeSession is the tmux session of the Claude Code that pid belongs to,
-// or "" when pid is something else. A call runs in a helper process of the
-// same program; a command Claude runs is another program and does not count.
-func (s *Server) claudeSession(pid int) string {
+// watchKey tells the pages when dictation is switched in Claude Code.
+func (h *voiceHub) watchKey() {
+	for was := claudeVoiceKey(); ; time.Sleep(3 * time.Second) {
+		if key := claudeVoiceKey(); key != was {
+			was = key
+			h.mu.Lock()
+			h.tell()
+			h.mu.Unlock()
+		}
+	}
+}
+
+// voiceAgent is the tmux session and the name of the agent that pid belongs
+// to, both "" when pid is something else. A call runs in a helper process of
+// the agent; a command the agent runs is another program and does not count.
+func (s *Server) voiceAgent(pid int) (session, agent string) {
 	paneOf := map[int]string{}
 	for name, pids := range tmux.PanePIDs() {
 		for _, p := range pids {
@@ -117,21 +145,25 @@ func (s *Server) claudeSession(pid int) string {
 		}
 	}
 	name := subagent.AncestorPane(pid, paneOf)
-	if name == "" || !s.subs.IsClaude(pid) {
-		return ""
+	switch {
+	case name == "":
+	case s.subs.IsClaude(pid):
+		return name, "claude-code"
+	case subagent.IsCodexVoice(pid):
+		return name, "codex"
 	}
-	return name
+	return "", ""
 }
 
-// update takes in which sessions' Claude has the devices open.
-func (h *voiceHub) update(uses map[string]voice.Use, now time.Time) {
+// update takes in which sessions' agents have the devices open.
+func (h *voiceHub) update(uses map[string]voiceUse, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for name, u := range uses {
 		if h.uses[name] == u {
 			continue
 		}
-		if h.uses[name] == (voice.Use{}) {
+		if !h.uses[name].on() {
 			// The page typed in last gets it, if it has voice. One that
 			// already carries another session's call keeps that when nobody
 			// typed here.
@@ -145,11 +177,12 @@ func (h *voiceHub) update(uses map[string]voice.Use, now time.Time) {
 				h.own(by.page)
 			}
 		}
-		log.Printf("voice: %s: microphone %v, speaker %v, page %q", name, u.Mic, u.Speaker, h.owner)
+		log.Printf("voice: %s: %s: microphone %v, speaker %v, page %q", name, u.Agent, u.Mic, u.Speaker, h.owner)
 	}
 	for name := range h.uses {
-		if uses[name] == (voice.Use{}) {
+		if !uses[name].on() {
 			log.Printf("voice: %s: done", name)
+			delete(h.hungUp, name)
 		}
 	}
 	h.uses = uses
@@ -185,7 +218,7 @@ func (h *voiceHub) state(session, page string) voiceState {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	u := h.uses[session]
-	st := voiceState{Type: "voice", Key: key, Mic: u.Mic, Speaker: u.Speaker}
+	st := voiceState{Type: "voice", Agent: u.Agent, Key: key, Mic: u.Mic, Speaker: u.Speaker}
 	switch h.owner {
 	case "":
 	case page:
@@ -265,7 +298,7 @@ func (h *voiceHub) typed(v *voiceViewer) {
 func (h *voiceHub) take(v *voiceViewer) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if v.page == "" || h.uses[v.session] == (voice.Use{}) {
+	if v.page == "" || !h.uses[v.session].on() {
 		return
 	}
 	log.Printf("voice: %s: taken by page %q", v.session, v.page)
@@ -273,7 +306,7 @@ func (h *voiceHub) take(v *voiceViewer) {
 	h.tell()
 }
 
-// play passes what Claude says to the owner. A socket that falls behind
+// play passes what the agent says to the owner. A socket that falls behind
 // loses the oldest audio, not the newest.
 func (h *voiceHub) play(frame []byte) {
 	h.mu.Lock()
@@ -296,7 +329,7 @@ func (h *voiceHub) play(frame []byte) {
 
 // handleVoice is the owner's audio socket: binary frames are audio, both
 // ways; text frames repeat the state, for a page whose pane has moved on to
-// another session. A normal close means Claude is done.
+// another session. A normal close means the agent is done.
 func (s *Server) handleVoice(w http.ResponseWriter, r *http.Request) {
 	h := &s.voice
 	k := &voiceSink{page: r.URL.Query().Get("page"), session: r.PathValue("name"),
@@ -310,7 +343,7 @@ func (s *Server) handleVoice(w http.ResponseWriter, r *http.Request) {
 		conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, why), time.Now().Add(time.Second))
 	}
 	h.mu.Lock()
-	if h.dev == nil || k.page == "" || h.owner != k.page || h.uses[k.session] == (voice.Use{}) {
+	if h.dev == nil || k.page == "" || h.owner != k.page || !h.uses[k.session].on() {
 		h.mu.Unlock()
 		bye(websocket.CloseNormalClosure, "not wanted")
 		return

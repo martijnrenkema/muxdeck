@@ -231,7 +231,13 @@ if [ "${1:-}" = "--new" ]; then
   done
   case "$agent" in
     claude) run='claude' ;;
-    codex) run='codex' ;;
+    codex)
+      run='codex'
+      # Codex ends a voice call when the desktop it belongs to is locked, and
+      # takes a terminal with a display for part of it. This one is used from
+      # a browser.
+      [ "$(uname)" = Linux ] && run='env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_SESSION_ID codex'
+      ;;
     gemini) run='gemini -i' ;;
     *) echo "--new: agent must be claude, codex or gemini" >&2; exit 2 ;;
   esac

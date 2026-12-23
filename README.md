@@ -66,9 +66,10 @@ coding agents in tmux and following them from a phone:
   suggestion in its input, two buttons appear just above it: *accept* puts it
   in the input, *send* sends it as well. The arrow in the pane's head is
   always there
-- **Claude's /voice on every device**: dictation and voice calls use the
-  microphone and speaker of the browser you are in, also when the daemon's
-  machine has neither (see [Voice](#voice))
+- **Call Claude or Codex from any device**: one button starts a voice call,
+  with the microphone and speaker of the browser you are in, also when the
+  daemon's machine has neither; Claude's dictation works too (see
+  [Voice](#voice))
 - **Made for a phone that sleeps**: the app starts from its own cache and
   brings the last session back, retries within a fraction of a second when the
   network is not up yet, and asks an open-looking socket for a sign of life.
@@ -256,23 +257,30 @@ tab, including the key bar.
 
 ## Voice
 
-Claude Code's `/voice` records from the machine it runs on, and a voice call
-talks through that machine's speaker. On Linux with PipeWire the daemon gives
-the machine a virtual pair. When a Claude opens them, the page you are typing
-in opens its own microphone, and the sound travels between the two until
-Claude is done. A red marker shows whenever the microphone is on.
+Claude Code and Codex can listen and talk, but they use the microphone and
+speaker of the machine they run on. On Linux with PipeWire the daemon gives
+that machine a virtual pair. When an agent opens them, the page you are using
+opens its own microphone, and the sound travels between the two until the
+agent is done. A red marker shows whenever the microphone is on.
 
-- On a keyboard, hold the space bar as usual. The microphone button in a
-  pane's head does the same for touch: hold it while speaking, or tap it to
-  start and tap it again to stop. It shows once dictation is on in Claude
-  (`/voice`).
-- `/voice call` works as it is. During a call the marker has *mute* and *hang
-  up*, and other devices showing the session can take the call over.
-- Dictation follows Claude's own `language` setting, English without one.
+- **The microphone button** in a pane's head calls the agent of that session,
+  Claude or Codex. Tap it again to hang up. Text in the input stays there, a
+  question on screen has to be answered first, and a call that is running in
+  another session ends. If no call starts, the page says why.
+- During a call the marker has *mute* and *hang up*, and other devices showing
+  the session can take the call over. Starting one by hand works as well:
+  `/voice call` in Claude, `/voice` or F8 in Codex.
+- **Dictation** is Claude's: with `/voice` on, hold the space bar, or hold the
+  button. It follows Claude's own `language` setting, English without one.
 - The browser asks for the microphone once per device. After that a page only
-  opens it for Claude Code itself, not for a command it runs, and only when
-  you typed in that session on that device in the last 15 seconds. Otherwise
-  it shows a button. Settings has a switch per device.
+  opens it for the agent itself, not for a command it runs, and only when you
+  typed in that session or tapped the button on that device in the last 15
+  seconds. Otherwise it shows a button. Settings has a switch per device.
+- A locked desktop: Claude has *Voice requests while locked* in `/config`.
+  Codex ends its calls when the desktop it belongs to is locked, and takes any
+  terminal with a display for part of it. So with voice on, a Codex started
+  from here (the launcher, a restore, `muxdeck-msg --new`) gets no display:
+  its calls go on, and it cannot open windows on that desktop.
 
 It needs `pw-cat` and `pw-dump` (`pipewire-bin`) and the ALSA plugin
 (`pipewire-alsa`), and HTTPS or localhost in the browser. A real microphone or
@@ -336,7 +344,8 @@ token.
 | GET    | `/api/sessions/{name}/mouse`  | `{"enabled"}` — tmux mouse mode |
 | POST   | `/api/sessions/{name}/mouse`  | `{"enabled"}` → set mouse mode  |
 | GET    | `/api/sessions/{name}/attach` | WebSocket terminal bridge       |
-| GET    | `/api/sessions/{name}/voice`  | WebSocket for the audio while Claude listens (24 kHz s16 mono) |
+| GET    | `/api/sessions/{name}/voice`  | WebSocket for the audio while an agent listens (24 kHz s16 mono) |
+| DELETE | `/api/sessions/{name}/voice`  | hang up the voice call of a session |
 | POST   | `/api/sessions/{name}/send`   | `{"text","enter"}` → type into it |
 | GET    | `/api/sessions/{name}/diff`   | git diff (worktree vs HEAD)     |
 | GET    | `/api/sessions/{name}/files`  | markdown files under cwd        |

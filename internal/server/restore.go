@@ -389,7 +389,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	var results []result
 	for _, x := range todo {
-		err := restoreSession(x)
+		err := s.restoreSession(x)
 		res := result{Name: x.Name}
 		if err != nil {
 			res.Error = err.Error()
@@ -407,7 +407,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
-func restoreSession(x savedSession) error {
+func (s *Server) restoreSession(x savedSession) error {
 	if !tmux.ValidName(x.Name) {
 		return tmux.ErrBadName
 	}
@@ -443,7 +443,7 @@ func restoreSession(x savedSession) error {
 	}
 	// The new shell needs a moment before it reads its first line.
 	time.Sleep(300 * time.Millisecond)
-	return tmux.SendKeys(x.Name, cmd, true)
+	return tmux.SendKeys(x.Name, s.offDesktop(cmd), true)
 }
 
 // handleRestoreDismiss forgets lost sessions: {"names": [...]}, or all.

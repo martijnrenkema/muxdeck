@@ -1,14 +1,14 @@
-// End-to-end test for voice: Claude Code's microphone and speaker are the
-// browser's. A sandboxed daemon (own HOME, tmux server, port and device
-// names), a stand-in for Claude that records and plays through ALSA, and
-// headless Chrome with a fake microphone.
+// End-to-end test for voice: the microphone and speaker of Claude Code and
+// Codex are the browser's. A sandboxed daemon (own HOME, tmux server, port and
+// device names), stand-ins for the agents that record and play through ALSA,
+// and headless Chrome with a fake microphone.
 //
 // Usage: MUXDECK_BIN=/path/to/muxdeck node voice.test.mjs
 // Needs PipeWire running for this user, pipewire-alsa and alsa-utils; it is
 // skipped without. PUPPETEER_EXECUTABLE_PATH picks the browser.
 
 import { spawn, execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -71,7 +71,6 @@ const device = `muxdeck-test-${process.pid}`;
 const alsa = join(home, "asound.conf");
 await writeFile(alsa, `pcm.default { type pipewire capture_node "${device}-mic" playback_node "${device}-speaker" }\nctl.default { type pipewire }\n`);
 await mkdir(join(home, ".claude"), { recursive: true });
-await writeFile(join(home, ".claude", "settings.json"), '{"voice":{"enabled":true,"mode":"hold"}}');
 const wav = (hz, seconds) => {
   const rate = 24000, n = rate * seconds, b = Buffer.alloc(44 + n * 2);
   b.write("RIFF", 0); b.writeUInt32LE(36 + n * 2, 4); b.write("WAVEfmt ", 8); b.writeUInt32LE(16, 16);
@@ -83,7 +82,19 @@ const wav = (hz, seconds) => {
 await writeFile(join(home, "speech.wav"), wav(700, 5)); // what the browser's microphone hears, on a loop
 await writeFile(join(home, "reply.wav"), wav(440, 60)); // what "Claude" says
 
-const env = { ...process.env, HOME: home, TMUX_TMPDIR: home, XDG_CONFIG_HOME: join(home, ".config"), MUXDECK_VOICE: device, ALSA_CONFIG_PATH: alsa };
+// The agents go by the names of their programs.
+const which = (tool) => realpath(execFileSync("which", [tool]).toString().trim());
+const agents = { claude: join(home, "agents", "claude"), codex: join(home, "agents", "codex") };
+await mkdir(join(home, "agents"));
+await mkdir(join(home, "codex", "voice"), { recursive: true });
+for (const to of Object.values(agents)) await copyFile(await which("bash"), to);
+await copyFile(await which("arecord"), join(home, "codex", "voice", "codex-voice-host"));
+// What the launcher starts: it only says which display it was given.
+await mkdir(join(home, "bin"));
+await writeFile(join(home, "bin", "codex"), '#!/bin/sh\necho "display is <$DISPLAY$WAYLAND_DISPLAY>"\n');
+await chmod(join(home, "bin", "codex"), 0o755);
+
+const env = { ...process.env, PATH: `${join(home, "bin")}:${process.env.PATH}`, DISPLAY: ":77", WAYLAND_DISPLAY: "wayland-77", HOME: home, TMUX_TMPDIR: home, XDG_CONFIG_HOME: join(home, ".config"), MUXDECK_VOICE: device, ALSA_CONFIG_PATH: alsa };
 for (const k of Object.keys(env)) if (/^(TMUX|TMUX_PANE|MUXDECK_(?!VOICE).*)$/.test(k)) delete env[k];
 const tmux = (...a) => execFileSync("tmux", ["-f", "/dev/null", ...a], { env });
 
@@ -98,7 +109,8 @@ const proxy = net.createServer((c) => {
   for (const [a, b] of [[c, up], [up, c]]) { a.on("error", () => b.destroy()); a.on("close", () => { b.destroy(); conns.delete(c); }); a.pipe(b); }
 });
 await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
-const url = `http://127.0.0.1:${proxy.address().port}/#work`;
+const url = `http://127.0.0.1:${proxy.address().port}/`;
+const settings = (voice) => writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ voice }));
 
 const browser = await puppeteer.launch({ args: ["--no-sandbox", "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
   `--use-file-for-fake-audio-capture=${join(home, "speech.wav")}`] });
@@ -115,7 +127,7 @@ async function cleanup() {
 }
 for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => cleanup().finally(() => process.exit(1)));
 
-async function open() {
+async function open(session = "work") {
   const page = await (await browser.createBrowserContext()).newPage();
   page.on("pageerror", (e) => assert("no script errors", false, e.message));
   await page.evaluateOnNewDocument(() => {
@@ -132,8 +144,8 @@ async function open() {
       return connect.call(this, to, ...r);
     };
   });
-  await page.goto(url, { waitUntil: "load" });
-  await until(page, () => panes[0].ws?.readyState === 1 && panes[0].voiceKey === "hold" && !document.querySelector(".p-mic").hidden, "the talk button shows");
+  await page.goto(`${url}#${session}`, { waitUntil: "load" });
+  await until(page, () => panes[0].ws?.readyState === 1 && panes[0].voiceKey != null && !document.querySelector(".p-mic").hidden, `the button shows for ${session}`);
   return page;
 }
 async function until(page, fn, name, limit = 8000) {
@@ -148,22 +160,34 @@ const debug = (page) => page.evaluate(() => ({ ...voice.debug(), pill: document.
 const click = (page, label) => page.evaluate((l) => [...document.querySelectorAll("#voice-pill button")].find((b) => b.textContent === l)?.click(), label);
 // Share of a recording's last second that is the test tone, in blocks of
 // 50 ms: a tone that starts over halfway is still that tone.
-async function hears(hz = 700) {
-  const b = await readFile(join(home, "mic.raw")), n = b.length >> 1, size = 800;
+async function hears(file = "mic.raw", rate = 16000, hz = 700) {
+  const b = await readFile(join(home, file)), n = b.length >> 1, size = rate / 20;
   let tone = 0, all = 0;
-  for (let from = Math.max(0, n - 16000); from + size <= n; from += size) {
+  for (let from = Math.max(0, n - rate); from + size <= n; from += size) {
     let re = 0, im = 0;
     for (let i = from; i < from + size; i++) {
-      const v = b.readInt16LE(i * 2) / 32768, w = (2 * Math.PI * hz * i) / 16000;
+      const v = b.readInt16LE(i * 2) / 32768, w = (2 * Math.PI * hz * i) / rate;
       re += v * Math.cos(w); im += v * Math.sin(w); all += v * v;
     }
     tone += (2 * (re * re + im * im)) / size;
   }
   return all < 0.1 ? 0 : tone / all;
 }
+const screen = (session) => tmux("capture-pane", "-p", "-t", `=${session}:`).toString();
+async function press(page, ms) {
+  const spot = await page.evaluate(() => { const r = document.querySelector(".p-mic").getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; });
+  await page.mouse.move(...spot);
+  await page.mouse.down();
+  await sleep(ms);
+  await page.mouse.up();
+}
+const tap = (page) => press(page, 60);
+const quiet = () => !voice.debug().mic && !voice.debug().want && document.querySelector("#voice-pill").hidden;
+const calls = () => voice.debug().mic && voice.debug().want?.mic && voice.debug().want.speaker && voice.debug().ws === 1;
 
 try {
-  tmux("new-session", "-d", "-s", "work", "-x", "90", "-y", "30", join(here, "voice-agent.sh"), home, join(home, "reply.wav"));
+  await settings({ enabled: true, mode: "hold" });
+  for (const [session, kind] of [["work", "claude"], ["second", "codex"]]) tmux("new-session", "-d", "-s", session, "-x", "90", "-y", "30", agents[kind], join(here, "voice-agent.sh"), kind, home, join(home, "reply.wav"));
   daemon = spawn(bin, ["-addr", `127.0.0.1:${daemonPort}`], { env });
   for (const s of [daemon.stdout, daemon.stderr]) s.on("data", (b) => { log += b; });
   for (let i = 0; i < 100; i++) { try { await fetch(`http://127.0.0.1:${daemonPort}/api/version`); break; } catch { await sleep(50); } }
@@ -180,24 +204,83 @@ try {
   await type(mac, "q");
   await until(mac, () => !voice.debug().mic && !voice.debug().want && document.querySelector("#voice-pill").hidden, "it closes when Claude is done");
 
-  console.log("talk button");
+  console.log("the button, held");
   const spot = await mac.evaluate(() => { const r = document.querySelector(".p-mic").getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; });
   await mac.mouse.move(...spot);
   await mac.mouse.down();
   await until(mac, () => voice.debug().want?.mic && voice.debug().ws === 1, "holding it dictates");
   await sleep(1300);
   assert("Claude hears it", (await hears()) > 0.8, (await hears()).toFixed(2));
+  assert("which is no call", !(await debug(mac)).want.speaker);
   await mac.mouse.up();
-  await until(mac, () => !voice.debug().mic && document.querySelector("#voice-pill").hidden, "letting go ends it", 1800);
-  await mac.mouse.down();
-  await sleep(80);
-  await mac.mouse.up();
-  await until(mac, () => voice.debug().want?.mic && voice.debug().ws === 1, "a tap starts it too");
+  await until(mac, quiet, "letting go ends it", 5000);
+
+  console.log("the button, tapped");
+  await mac.focus(".xterm-helper-textarea");
+  await mac.keyboard.type("half a thought");
+  await sleep(300);
+  await tap(mac);
+  assert("it says that it calls", (await debug(mac)).pill === "calling Claude", (await debug(mac)).pill);
+  await until(mac, calls, "a tap calls Claude");
   await sleep(1300);
-  assert("and leaves it on", (await debug(mac)).mic);
+  assert("Claude hears the browser", (await hears()) > 0.8, (await hears()).toFixed(2));
+  await until(mac, () => window.__peak() > 0.1, "and is heard");
+  assert("only the command was sent", screen("work").startsWith("❯ /voice call\n"), JSON.stringify(screen("work").slice(0, 40)));
+  assert("what stood in the input stands there again", screen("work").includes("❯ half a thought\n"));
+  await tap(mac);
+  await until(mac, quiet, "the next tap hangs up", 5000);
+  await mac.keyboard.press("Enter");
+  await type(mac, "?");
+  await sleep(300);
+  await tap(mac);
+  await until(mac, () => document.querySelector("#voice-pill").textContent.includes("answer that first"), "a question on screen comes first");
+  assert("and is not answered by the tap", screen("work").includes("1. Yes") && !screen("work").includes("answered"));
+  assert("the microphone is off again", !(await debug(mac)).mic);
+  await click(mac, "ok");
+  await type(mac, "n");
+  await settings({ enabled: false, mode: "hold" });
+  await until(mac, () => panes[0].voiceKey === "" && !document.querySelector(".p-mic").hidden, "the page hears that dictation was switched off");
+  await press(mac, 700);
+  await until(mac, calls, "without dictation, holding it calls as well");
+
+  console.log("Codex");
+  await fetch(`http://127.0.0.1:${daemonPort}/api/agent/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"session":"second","agent":"codex","state":"idle"}' });
+  const other = await open("second");
+  assert("the button names it", (await other.evaluate(() => document.querySelector(".p-mic").title)) === "call Codex");
+  await other.focus(".xterm-helper-textarea");
+  await other.keyboard.type("not yet");
+  assert("Claude is still on the phone", await mac.evaluate(calls));
+  await tap(other);
+  await until(other, calls, "a tap calls Codex");
+  assert("as Codex", (await debug(other)).want.agent === "codex");
+  await until(mac, quiet, "which ends the call with Claude");
+  await sleep(1300);
+  assert("Codex hears the browser", (await hears("codex.raw", 48000)) > 0.8, (await hears("codex.raw", 48000)).toFixed(2));
+  await until(other, () => window.__peak() > 0.1, "and is heard");
+  assert("the input is left alone", screen("second").includes("› not yet\n"));
+  await tap(other);
+  await until(other, quiet, "the next tap hangs up", 5000);
+  assert("once", screen("second").includes("conversation ended"));
+  await writeFile(join(home, "locked"), "");
+  await tap(other);
+  await until(other, () => document.querySelector("#voice-pill").textContent.includes("computer is locked"), "it says why a locked computer has no call");
+  assert("with the microphone off", !(await debug(other)).mic);
+  await fetch(`http://127.0.0.1:${daemonPort}/api/sessions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "third", dir: home, agent: "codex" }) });
+  await sleep(1500);
+  assert("started from here, Codex is not part of the desktop", screen("third").includes("display is <>"), JSON.stringify(screen("third").slice(-120)));
+  await other.close();
+
+  console.log("a dictation key that is tapped");
+  await settings({ enabled: true, mode: "tap" });
+  await until(mac, () => panes[0].voiceKey === "tap", "the page hears of it");
+  await mac.mouse.move(...spot);
   await mac.mouse.down();
+  await until(mac, () => voice.debug().want?.mic, "holding the button presses it once");
+  await sleep(200);
   await mac.mouse.up();
-  await until(mac, () => !voice.debug().mic && document.querySelector("#voice-pill").hidden, "until the next tap", 1800);
+  await sleep(1200);
+  await type(mac, "q");
+  await until(mac, quiet, "and nothing is left on");
 
   console.log("another program");
   await type(mac, "x");
@@ -230,7 +313,7 @@ try {
   await sleep(1500);
   assert("Claude hears the new one", (await hears()) > 0.8, (await hears()).toFixed(2));
   await type(phone, "q");
-  await until(phone, () => !voice.debug().mic && document.querySelector("#voice-pill").hidden, "hanging up ends it", 1500);
+  await until(phone, () => !voice.debug().mic && document.querySelector("#voice-pill").hidden, "hanging up ends it", 5000);
 
   console.log("nobody asked");
   await sleep(500);

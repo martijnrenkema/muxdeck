@@ -391,7 +391,7 @@ class Pane {
           <button class="p-font" data-d="-1" title="smaller text">A&minus;</button>
           <button class="p-font" data-d="1" title="larger text">A+</button>
           <button class="p-find" title="find in scrollback">find</button>
-          <button class="p-mic" hidden title="talk to Claude: hold while you speak, or tap to start and tap to stop" aria-label="talk to Claude">${icon("mic")}</button>
+          <button class="p-mic" hidden title="call the agent" aria-label="call the agent">${icon("mic")}</button>
           <button class="p-quiet" hidden title="notify me when this session stops printing (a build, a deploy, a job over SSH)">${icon("bell")}</button>
           <button class="p-mouse" hidden title="tmux mouse mode: wheel/touch scrolls the session instead of the page">mouse</button>
           <button class="p-right" hidden title="right arrow: takes the suggestion in the input" aria-label="right arrow">&rarr;</button>
@@ -1380,7 +1380,7 @@ class Pane {
           const m = JSON.parse(e.data);
           if (m.type === "hb") { this.hbSeen = true; return; }
           if (m.type === "pong") { this.canPing = true; this.pongAt = Date.now(); return; }
-          if (m.type === "voice") { window.voice?.message(this, m); return; }
+          if (m.type === "voice" || m.type === "voice-call") { window.voice?.message(this, m); return; }
           if (m.type === "error") this.term.write(`\r\n[muxdeck] ${m.data}\r\n`);
         } catch {}
       };
@@ -1641,7 +1641,7 @@ class Pane {
       this.search = null;
     }
     this.session = null;
-    this.voiceKey = "";
+    this.voiceKey = null;
     this.retries = 0;
     this.deliberate = false;
     this.setOffline(false);
@@ -3376,7 +3376,7 @@ async function renderSettings(body, pushInfo, ver) {
     touch && setRow("Key bar", setToggle(prefs.keybar, (v) => { prefs.keybar = v; savePrefs(); applyKeybarPref(); })),
     touch && setRow("Keyboard corrections", setToggle(prefs.imefix, (v) => { prefs.imefix = v; savePrefs(); }), "Suggestions and autocorrect replace text instead of repeating it. Reload to apply"),
     touch && setRow("Extra keys", keys, "One per line: label=keys. ^C is ctrl-C, \\n is enter, \\e is escape"),
-    window.voice?.can && setRow("Voice", setToggle(prefs.voice, (v) => { prefs.voice = v; savePrefs(); window.voice.apply(); }), "Claude's /voice uses this device's microphone and speaker, only while it is listening"),
+    window.voice?.can && setRow("Voice", setToggle(prefs.voice, (v) => { prefs.voice = v; savePrefs(); window.voice.apply(); }), "calls and dictation in Claude and Codex use this device's microphone and speaker, only while they listen"),
     setRow("Limits row in sidebar", setToggle(prefs.limits, (v) => { prefs.limits = v; savePrefs(); refreshSessions(); })),
     setRow("Agent chips in sidebar", setToggle(prefs.chips, (v) => { prefs.chips = v; savePrefs(); refreshSessions(); })),
   ));

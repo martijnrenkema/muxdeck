@@ -367,6 +367,7 @@ body {
 .pane-tools button.armed { background: var(--accent); border-color: var(--accent); color: #0b0e11; }
 .pane-tools button[hidden] { display: none; }
 .pane-tools .p-mic { touch-action: none; user-select: none; -webkit-user-select: none; }
+.pane-tools .p-mic.calling { color: var(--accent); animation: agent-pulse 1.2s ease-in-out infinite; }
 /* on a phone the name of the session needs the room; Settings has the text
    size too */
 @media (pointer: coarse) and (max-width: 640px) {
@@ -848,6 +849,7 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: max-content; /* placed from the middle, it would get half the screen */
   max-width: calc(100vw - 24px);
   background: var(--bg-panel);
   color: var(--fg);

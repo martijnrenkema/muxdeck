@@ -279,3 +279,40 @@ func TestIsClaude(t *testing.T) {
 		t.Fatal("a stale registry file counts")
 	}
 }
+
+// Codex's voice helper counts by its name and its parent; the same name under
+// another program does not, nor does a command that Codex runs.
+func TestIsCodexVoice(t *testing.T) {
+	sh, err := os.ReadFile("/bin/sh")
+	if _, e := os.Stat("/proc/self/exe"); e != nil || err != nil {
+		t.Skip("needs /proc and /bin/sh")
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"codex", "other", "codex-voice-host", "record"} {
+		if err := os.WriteFile(filepath.Join(dir, name), sh, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		parent, child string
+		want          bool
+	}{{"codex", "codex-voice-host", true}, {"other", "codex-voice-host", false}, {"codex", "record", false}} {
+		// "; :" keeps both shells from replacing themselves by what they run.
+		cmd := exec.Command(filepath.Join(dir, c.parent), "-c", filepath.Join(dir, c.child)+` -c 'echo $$; read x; :'; :`)
+		in, _ := cmd.StdinPipe()
+		out, _ := cmd.StdoutPipe()
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		fmt.Fscan(out, &pid)
+		if got := IsCodexVoice(pid); pid == 0 || got != c.want {
+			t.Errorf("%s under %s (pid %d): %v", c.child, c.parent, pid, got)
+		}
+		in.Close()
+		cmd.Wait()
+	}
+	if IsCodexVoice(1 << 30) {
+		t.Error("a process that is gone counts")
+	}
+}

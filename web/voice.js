@@ -1,15 +1,16 @@
-// Claude Code's /voice, with the microphone and speaker of this device. The
-// machine Claude runs on has a virtual pair (internal/voice in the daemon);
-// when Claude opens those, the daemon says so over the attach socket of the
-// page that is being typed in, and that page carries the audio over a socket
-// of its own until Claude is done. Nothing listens in between.
+// Voice in Claude Code and Codex, with the microphone and speaker of this
+// device. The machine they run on has a virtual pair (internal/voice in the
+// daemon); when an agent opens those, the daemon says so over the attach
+// socket of the page that is being typed in, and that page carries the audio
+// over a socket of its own until the agent is done. Nothing listens in
+// between.
 window.voice = (() => {
   const page = crypto.randomUUID?.() || Math.random().toString(36).slice(2);
   const can = !!(window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.AudioWorkletNode);
   const on = () => can && prefs.voice;
   const pill = $("#voice-pill");
 
-  let want = null; // what Claude has open here: { key, mic, speaker }
+  let want = null; // what an agent has open here: { key, agent, mic, speaker }
   let offer = null; // the same, but not on this device
   let muted = false, problem = "";
 
@@ -85,8 +86,8 @@ window.voice = (() => {
     mic = null;
   }
 
-  // Opens the microphone ahead of Claude asking for it, so that the first
-  // words are not lost; closes it again when Claude does not ask.
+  // Opens the microphone ahead of the agent asking for it, so that the first
+  // words are not lost; closes it again when it does not ask.
   function warm(ms) {
     if (!on()) return;
     warmUntil = Date.now() + ms;
@@ -134,7 +135,7 @@ window.voice = (() => {
       ws = null;
       if (!want || want.key !== key) return;
       if (e.code === 1000) { end(); return; }
-      // The network, not Claude: a call goes on over a new socket.
+      // The network, not the agent: a call goes on over a new socket.
       lostAt ||= Date.now();
       if (Date.now() - lostAt > 30000) { end(); return; }
       clearTimeout(retry);
@@ -158,16 +159,17 @@ window.voice = (() => {
     if (uses && m.owner === "here") {
       if (want && want.key !== key) closeSocket();
       if (!want) muted = false;
-      want = { key, mic: m.mic, speaker: m.speaker };
-      // What it was opened early for is here: from now on Claude decides.
+      want = { key, agent: m.agent, mic: m.mic, speaker: m.speaker };
+      // What it was opened early for is here: from now on the agent decides.
       if (m.mic) warmUntil = 0;
+      if (calling?.key === key) called("");
       if (offer?.key === key) offer = null;
       settle();
     } else {
       if (want?.key === key) end();
       // A dictation on another device is over in seconds; a call, or one
       // that no device feeds, can be brought here.
-      if (uses && (!m.owner || (m.mic && m.speaker))) offer = { key, free: !m.owner };
+      if (uses && (!m.owner || (m.mic && m.speaker))) offer = { key, agent: m.agent, free: !m.owner };
       else if (offer?.key === key) offer = null;
     }
     paint();
@@ -208,7 +210,7 @@ window.voice = (() => {
 
   let painted = "";
   function paint() {
-    for (const p of panes) paintTalk(p);
+    for (const p of panes) paintButton(p);
     const call = want?.mic && want.speaker;
     let text = "", live = false;
     const acts = [];
@@ -216,23 +218,29 @@ window.voice = (() => {
     else if (want) {
       live = !!mic && !muted && ws?.readyState === WebSocket.OPEN;
       text = lostAt ? "reconnecting" : want.mic && !mic ? "opening the microphone" : muted ? "muted" : call ? "on a call" : want.mic ? "listening" : "speaking";
+    } else if (note) text = note;
+    else if (calling) {
+      live = !!mic;
+      text = `calling ${AGENT_LABELS[calling.agent]}`;
     } else if (offer) {
-      text = offer.free ? "Claude wants a microphone" : "on a call on another device";
+      text = offer.free ? `${AGENT_LABELS[offer.agent] || "Claude"} wants a microphone` : "on a call on another device";
       acts.push("take");
     } else if (mic) { text = "microphone on"; live = true; }
     if (want?.speaker && graph?.ctx.state === "suspended") acts.push("sound");
     if (call) acts.push(muted ? "unmute" : "mute", "hang up");
-    const key = want?.key || offer?.key || "";
+    if (note && !want && !problem) acts.push("ok");
+    const key = want?.key || calling?.key || offer?.key || "";
     const now = JSON.stringify([text, live, acts, key]);
     if (now === painted) return;
     painted = now;
     pill.hidden = !text;
     pill.classList.toggle("live", live);
-    pill.classList.toggle("bad", !!problem);
+    pill.classList.toggle("bad", !!problem || acts.includes("ok"));
     const label = document.createElement("span");
     label.className = "v-text";
-    label.textContent = key && (call || offer) ? `${key} · ${text}` : text;
+    label.textContent = key && (call || offer) && !acts.includes("ok") ? `${key} · ${text}` : text;
     pill.replaceChildren(label, ...acts.map((a) => ({
+      ok: () => button("ok", "", () => say("")),
       take: () => button("use this device", "bring the microphone and speaker here", take),
       sound: () => button("turn sound on", "the browser wants a tap before it plays sound", () => { graph.ctx.resume().catch(() => {}); }),
       mute: () => button("mute", "keep this device's microphone silent", () => setMuted(true)),
@@ -247,10 +255,9 @@ window.voice = (() => {
     paint();
   }
 
-  // Claude's own shortcut for it, sent to the session the call is in: the
-  // pane may show another one by now.
+  // Not over a pane's socket: the pane may show another session by now.
   function hangUp() {
-    api(keyApi(want.key, "/send"), { method: "POST", body: JSON.stringify({ text: "\x18h", enter: false }) }).catch(() => {});
+    api(keyApi(want.key, "/voice"), { method: "DELETE" }).catch(() => {});
   }
 
   function take() {
@@ -260,34 +267,105 @@ window.voice = (() => {
     p.ws.send('{"type":"voice-take"}');
   }
 
-  // --- the talk button in a pane's head, for devices without a space bar to
-  // hold. Hold it while speaking, or tap it to start and again to stop. It
-  // presses Claude's dictation key: held down (a run of spaces) or once.
+  // --- the button in a pane's head, for Claude and for Codex. A tap calls
+  // the agent, or hangs up; the daemon knows how for each. Holding it dictates
+  // instead, where Claude has that on: it presses Claude's dictation key, held
+  // down (a run of spaces) or once at either end.
 
-  let talk = null;
+  const agentOf = (p) => allSessions().find((s) => s.key === p.session)?.agent?.agent;
+  const callable = (p) => ["claude-code", "codex"].includes(agentOf(p));
+  const dictates = (p) => !!p.voiceKey && agentOf(p) === "claude-code";
+  const inCall = (key) => !!(want?.key === key && want.mic && want.speaker);
 
-  function paintTalk(p) {
+  let press = null; // the button is down: { pane, timer, held }
+  let pressedAt = 0;
+  let calling = null; // a call was asked for: { key, agent, timer }
+  let talk = null; // dictating with the button
+
+  function paintButton(p) {
     const b = p.el.querySelector(".p-mic");
-    const claude = allSessions().find((s) => s.key === p.session)?.agent?.agent === "claude-code";
-    b.hidden = !(on() && p.voiceKey && p.session && claude && !p.view);
-    b.classList.toggle("armed", talk?.pane === p || (!!want?.mic && !want.speaker && want.key === p.session));
+    b.hidden = !(on() && p.voiceKey != null && p.session && !p.view && callable(p));
+    if (b.hidden) return;
+    const busy = calling?.key === p.session, call = inCall(p.session);
+    b.classList.toggle("armed", call || talk?.pane === p || (!!want?.mic && want.key === p.session));
+    b.classList.toggle("calling", busy);
+    const who = AGENT_LABELS[agentOf(p)];
+    const title = call ? `hang up on ${who}` : busy ? `calling ${who}` : `call ${who}${dictates(p) ? ", or hold to dictate" : ""}`;
+    if (b.title !== title) { b.title = title; b.setAttribute("aria-label", title); }
+  }
+
+  function pressDown(p) {
+    if (press || talk || calling) return;
+    press = { pane: p, held: false, timer: 0 };
+    if (!dictates(p) || want?.key === p.session) return;
+    press.timer = setTimeout(() => { press.held = true; talkDown(p); }, 300);
+  }
+
+  function pressUp(tapped) {
+    const was = press;
+    press = null;
+    pressedAt = Date.now();
+    if (!was) return;
+    clearTimeout(was.timer);
+    if (was.held) talkEnd();
+    else if (tapped) tap(was.pane);
+  }
+
+  function tap(p) {
+    if (inCall(p.session)) hangUp();
+    else if (offer?.key === p.session) take();
+    else if (want?.key !== p.session) call(p);
+  }
+
+  function call(p) {
+    if (calling || p.ws?.readyState !== WebSocket.OPEN) return;
+    say("");
+    const c = calling = { key: p.session, agent: agentOf(p), timer: 0 };
+    warm(60000); // inside the tap: browsers that want one are satisfied
+    // The microphone first: the browser may have to ask for it, and without
+    // it there is nothing to call with.
+    openMic().then(() => {
+      if (calling !== c) return;
+      if (problem || p.session !== c.key || p.ws?.readyState !== WebSocket.OPEN) { called(problem || "the call did not start"); return; }
+      // The daemon gives the agent 15 seconds, and says so when that was not
+      // enough; a connection that broke says nothing.
+      warm(20000);
+      c.timer = setTimeout(() => called("the call did not start"), 20000);
+      p.ws.send('{"type":"voice-call"}');
+    });
+    paint();
+  }
+
+  // The call is there, or it is not and this is why.
+  function called(error) {
+    if (!calling) return;
+    clearTimeout(calling.timer);
+    calling = null;
+    if (error) {
+      say(error);
+      if (!want) { warmUntil = 0; settle(); }
+    }
+    paint();
+  }
+
+  let note = "", noteTimer = 0;
+  function say(text) {
+    note = text;
+    clearTimeout(noteTimer);
+    if (text) noteTimer = setTimeout(() => say(""), 12000);
+    paint();
   }
 
   function talkDown(p) {
-    if (talk) { talkEnd(); return; }
-    if (p.voiceKey === "tap") {
-      const stop = want?.mic && want.key === p.session;
-      if (!stop) warm(4000);
-      Promise.race([stop || openMic(), new Promise((r) => setTimeout(r, 1500))]).then(() => p.send(" "));
-      return;
-    }
-    const t = talk = { pane: p, key: p.session, at: Date.now(), sent: 0, timer: 0 };
+    const t = talk = { pane: p, key: p.session, sent: 0, timer: 0 };
     warm(6000);
-    // Claude starts to listen as soon as the key is held; wait for the
+    // Claude starts to listen as soon as the key is pressed; wait for the
     // microphone, so it hears the first word.
     Promise.race([openMic(), new Promise((r) => setTimeout(r, 2500))]).then(() => {
       if (talk !== t) return;
       if (problem) { talkStop(); return; }
+      t.sent = Date.now();
+      if (p.voiceKey === "tap") { p.send(" "); return; }
       const beat = () => {
         const listening = want?.mic && want.key === t.key;
         t.heard ||= listening;
@@ -295,16 +373,10 @@ window.voice = (() => {
         if (p.session !== t.key || p.ws?.readyState !== WebSocket.OPEN || (!listening && (t.heard || Date.now() - t.sent > 2500))) { talkStop(); return; }
         p.send(" ", true);
       };
-      t.sent = Date.now();
       t.timer = setInterval(beat, 40);
       beat();
     });
     paint();
-  }
-
-  function talkUp() {
-    // A short tap keeps it on until the next one.
-    if (talk && !talk.ending && Date.now() - talk.at > 400) talkEnd();
   }
 
   // A little longer than the finger: the last syllable is still on its way.
@@ -315,8 +387,10 @@ window.voice = (() => {
   }
 
   function talkStop() {
-    clearInterval(talk?.timer);
+    const t = talk;
     talk = null;
+    clearInterval(t?.timer);
+    if (t?.sent && t.pane.voiceKey === "tap" && t.pane.session === t.key) t.pane.send(" ");
     if (!want?.mic) { warmUntil = 0; settle(); }
     paint();
   }
@@ -331,7 +405,7 @@ window.voice = (() => {
   document.addEventListener("keydown", (e) => {
     if (e.code !== "Space" || !e.repeat || !granted || mic || opening || !on() || e.ctrlKey || e.metaKey || e.altKey) return;
     const p = panes.find((x) => x.term && x.el.contains(e.target));
-    if (p?.voiceKey === "hold" && !p.el.querySelector(".p-mic").hidden) warm(1500);
+    if (p?.voiceKey === "hold" && dictates(p) && !p.view) warm(1500);
   }, true);
 
   function hello(p) {
@@ -341,22 +415,28 @@ window.voice = (() => {
   const api_ = {
     can,
     hello,
-    message(p, m) { p.voiceKey = m.key; state(p.session, m); },
+    message(p, m) {
+      if (m.type === "voice-call") { if (calling?.key === p.session) called(m.error); return; }
+      p.voiceKey = m.key;
+      state(p.session, m);
+    },
     bind(p) {
       const b = p.el.querySelector(".p-mic");
       b.addEventListener("pointerdown", (e) => {
         e.preventDefault(); // the terminal keeps focus, the keyboard its place
         b.setPointerCapture?.(e.pointerId);
-        talkDown(p);
+        pressDown(p);
       });
-      b.addEventListener("pointerup", talkUp);
-      b.addEventListener("pointercancel", talkUp);
+      b.addEventListener("pointerup", () => pressUp(true));
+      b.addEventListener("pointercancel", () => pressUp(false));
+      // From the keyboard, or a screen reader: no pointer comes with it.
+      b.addEventListener("click", () => { if (Date.now() - pressedAt > 700) tap(p); });
       b.addEventListener("contextmenu", (e) => e.preventDefault());
     },
-    refresh() { for (const p of panes) paintTalk(p); },
+    refresh() { for (const p of panes) paintButton(p); },
     // The setting changed.
     apply() {
-      if (!prefs.voice) { offer = null; warmUntil = 0; end(); }
+      if (!prefs.voice) { called(""); offer = null; warmUntil = 0; end(); }
       for (const p of panes) hello(p);
       paint();
     },

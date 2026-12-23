@@ -613,6 +613,20 @@ func PasteTo(pane, text string) error {
 	return nil
 }
 
+// Keys presses keys, by tmux's names for them, in one pane.
+func Keys(pane string, keys ...string) error {
+	if !paneRe.MatchString(pane) {
+		return errors.New("bad pane id")
+	}
+	return run(append([]string{"send-keys", "-t", pane}, keys...)...)
+}
+
+// TypeTo types text in one pane, key by key.
+func TypeTo(pane, text string) error { return Keys(pane, "-l", "--", text) }
+
+// LeaveMode ends copy mode in one pane: keys go to the application again.
+func LeaveMode(pane string) error { return Keys(pane, "-X", "cancel") }
+
 // Enter presses Enter in one pane.
 func Enter(pane string) error {
 	if !paneRe.MatchString(pane) {
@@ -627,6 +641,19 @@ func ScreenOf(pane string) (string, error) {
 		return "", errors.New("bad pane id")
 	}
 	out, err := exec.Command(Bin, "capture-pane", "-p", "-t", pane).CombinedOutput()
+	if err != nil {
+		return "", cmdErr("capture-pane", out, err)
+	}
+	return string(out), nil
+}
+
+// StyledScreenOf is ScreenOf with the colours and attributes as escape
+// sequences.
+func StyledScreenOf(pane string) (string, error) {
+	if !paneRe.MatchString(pane) {
+		return "", errors.New("bad pane id")
+	}
+	out, err := exec.Command(Bin, "capture-pane", "-e", "-p", "-t", pane).CombinedOutput()
 	if err != nil {
 		return "", cmdErr("capture-pane", out, err)
 	}

@@ -98,6 +98,7 @@ func New(static fs.FS, token string, foldCase bool, remotes *remote.Manager, mus
 	s.mux.HandleFunc("POST /api/sessions/{name}/mouse", s.auth(s.handleMouseSet))
 	s.mux.HandleFunc("GET /api/sessions/{name}/attach", s.auth(s.handleAttach))
 	s.mux.HandleFunc("GET /api/sessions/{name}/voice", s.auth(s.handleVoice))
+	s.mux.HandleFunc("DELETE /api/sessions/{name}/voice", s.auth(s.handleHangUp))
 	s.mux.HandleFunc("POST /api/sessions/{name}/send", s.auth(s.handleSend))
 	s.mux.HandleFunc("POST /api/sessions/{name}/upload", s.auth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/sessions/{name}/diff", s.auth(s.handleDiff))
@@ -611,7 +612,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		s.noteLaunch(dir)
 	}
 	if command != "" {
-		if err := tmux.SendKeys(body.Name, command, true); err != nil {
+		if err := tmux.SendKeys(body.Name, s.offDesktop(command), true); err != nil {
 			log.Printf("new session %s: start command: %v", body.Name, err)
 		}
 	}
@@ -981,8 +982,10 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 			}
 			s.watch.set(name, viewer, msg.Data == "active")
 		case "voice":
-			// This page can lend its microphone and speaker to Claude.
+			// This page can lend its microphone and speaker to an agent.
 			s.voice.join(talker, msg.Data, send, stopPing)
+		case "voice-call":
+			go s.callFrom(talker, send)
 		case "voice-take":
 			s.voice.take(talker)
 		case "ping":

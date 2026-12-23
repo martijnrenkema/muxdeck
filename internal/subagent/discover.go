@@ -195,6 +195,18 @@ func (t *Tracker) IsClaude(pid int) bool {
 	return false
 }
 
+// IsCodexVoice reports whether pid is the helper Codex starts for a voice
+// call. It keeps its /proc/pid/exe to itself, so what counts is its name and
+// that Codex itself is its parent: a command Codex runs has another name.
+func IsCodexVoice(pid int) bool {
+	comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil || strings.TrimSpace(string(comm)) != "codex-voice-hos" { // cut off at 15
+		return false
+	}
+	exe, _ := os.Readlink("/proc/" + strconv.Itoa(parentPID(pid)) + "/exe")
+	return filepath.Base(strings.TrimSuffix(exe, " (deleted)")) == "codex"
+}
+
 // parentPID is 0 when pid is gone.
 func parentPID(pid int) int {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
